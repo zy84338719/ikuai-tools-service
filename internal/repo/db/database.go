@@ -81,6 +81,7 @@ func Init(cfg *conf.DatabaseConfig) error {
 		&model.PortQuota{},
 		&model.PortalAnnouncement{},
 		&model.PortalSetting{},
+		&model.DockerDigestBaseline{},
 	); err != nil {
 		return fmt.Errorf("auto-migrate: %w", err)
 	}
