@@ -1,100 +1,82 @@
-# ikuai-tools-service configuration example.
-# Copy to configs/config.yaml and fill in your values.
+# ikuai-tools-service (oekit + CloudWeGo Hertz + Kitex AgentGateway)
+# Run directly without config file for quick SQLite dev mode, or copy & customize.
 
 server:
   host: "0.0.0.0"
   port: 9997
-  mode: "debug"       # debug | release (release mode requires auth.api_key)
-  read_timeout: 30    # seconds
+  mode: "debug"       # debug | release (release requires auth.api_key)
+  read_timeout: 30
   write_timeout: 30
-  # CORS allowlist for the browser UI. Empty (default) = allow any origin
-  # (fine for a trusted LAN). For any non-isolated deployment, list the exact
-  # origins allowed, e.g. ["https://ikuai.example.com"].
-  cors_origins: []
+  cors_origins:
+    - "*"
+
+# CloudWeGo Kitex bidirectional stream gateway for cross-network ikuai-agent
+agent_gateway:
+  enabled: true
+  host: "0.0.0.0"
+  port: 9898
+  service_name: "ikuai-agent-gateway"
+  insecure: true      # false in production with tls_cert & tls_key
+  # tls_cert: "/app/certs/server.crt"
+  # tls_key: "/app/certs/server.key"
+  default_report_interval_sec: 15
+  viewer_report_interval_sec: 5
+  telemetry_retention_days: 7
+  rpc_timeout_sec: 20
+
+crypto:
+  # Optional base64 32-byte AES key; auto-generated to master_key_file if empty.
+  master_key: ""
+  master_key_file: "data/.master.key"
+
+web:
+  # Auto-detects ../ikuai-frontend/dist or ./web/dist when empty.
+  static_dir: ""
 
 database:
   driver: "sqlite"    # sqlite | mysql | postgres
-  db_name: "ikuai-tools-service.db"
-  # For mysql / postgres:
-  # host: "localhost"
-  # port: 3306
-  # user: "root"
-  # password: ""
-  # db_name: "ikuai-tools-service"
-  # ssl_mode: "disable"
+  db_name: "data/ikuai-tools-service.db"
 
-# Redis is optional. If unreachable the service continues without a cache
-# (used for auth-token caching / rate limiting when present).
 redis:
+  enabled: false
   host: "localhost"
   port: 6379
   password: ""
   db: 0
 
 log:
-  level: "info"       # debug | info | warn | error
-  filename: ""        # empty = stdout; set a path like "logs/app.log" for file output
-  max_size: 100       # MB per file
+  level: "info"
+  filename: ""
+  max_size: 100
   max_backups: 10
-  max_age: 30         # days
+  max_age: 30
   compress: true
 
 app:
   name: "ikuai-tools-service"
-  version: "1.0.0"
+  version: "2.0.0"
 
-# ── Authentication ────────────────────────────────────────────────────────────
-# When api_key is set, every non-public request must carry
-#   Authorization: Bearer <api_key>   or   X-API-Key: <api_key>
-# Leave empty to disable auth (trusted LAN only).
+# Leave empty in trusted LAN debug mode; set strong key for release mode.
 auth:
   api_key: ""
   realm: "ikuai-tools-service"
 
-# ── Default router (legacy single-router bootstrap) ───────────────────────────
-# If token is set, a router named "default" is registered at startup. Most
-# deployments should instead manage routers via the /api/v1/routers API (which
-# persists to the database and survives restarts). The username/password fields
-# are ignored by the v4-only SDK and kept only for backward compatibility.
+# Optional default direct router (you can also add Direct or Agent routers in UI)
 ikuai:
-  base_url: "https://<router-ip>"   # e.g. https://192.168.1.1
-  token: ""                         # personal API token (系统设置 → 个人令牌)
-  insecure: true                    # skip TLS verification (self-signed certs)
-  timeout: 30                       # seconds per request
-  # username: ""   # deprecated (v4-only SDK)
-  # password: ""   # deprecated (v4-only SDK)
+  base_url: ""
+  token: ""
+  insecure: true
+  timeout: 30
 
 metrics:
-  enabled: true
+  enabled: false
   namespace: "ikuai"
   path: "/metrics"
-  port: 9100          # Prometheus exporter port (separate from the main API port)
+  port: 9100
 
-# ── Scheduled jobs ────────────────────────────────────────────────────────────
-# Each job runs once per registered router, so adding a router (via the API)
-# makes the next tick cover it automatically.
 jobs:
-  skip_start: false   # true = don't run jobs immediately on startup, wait for first cron tick
-  gh_proxy: ""        # GitHub proxy prefix, e.g. "https://ghproxy.com"
-                      # Applied automatically to raw.githubusercontent.com / github.com URLs.
-
-  # max_per_record controls the maximum entries per iKuai rule record.
-  # Defaults match iKuai firmware limits; only override if your firmware differs.
+  skip_start: false
+  gh_proxy: ""
   max_per_record:
-    isp: 5000         # max IPs per custom_isp record
-    domain: 1000      # max domains per stream_domain record
-
-  # custom_isp:
-  #   - cron: "0 */4 * * *"    # every 4 hours (standard cron syntax) or a Go duration like "4h"
-  #     tag: "cn"               # identifies owned records; iKuai name = "IKBcn"
-  #     url:
-  #       - "https://raw.githubusercontent.com/user/repo/main/isp-list.txt"
-
-  # stream_domain:
-  #   - cron: "0 */4 * * *"
-  #     tag: "proxy"            # identifies owned records; comment = "IKBproxy:1", "IKBproxy:2", ...
-  #     interface:
-  #       - "wan1"              # iKuai WAN interface name(s)
-  #     src_addr: ""            # optional source address filter
-  #     url:
-  #       - "https://raw.githubusercontent.com/user/repo/main/domain-list.txt"
+    isp: 5000
+    domain: 1000

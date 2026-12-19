@@ -2,11 +2,13 @@ package db
 
 import (
 	"fmt"
+	"os"
+	"path/filepath"
 	"time"
 
 	"github.com/glebarez/sqlite"
-	"github.com/zy84338719/ikuai-tools-service/internal/conf"
 	"github.com/oekit/logx"
+	"github.com/zy84338719/ikuai-tools-service/internal/conf"
 	"github.com/zy84338719/ikuai-tools-service/internal/repo/db/model"
 	"gorm.io/driver/mysql"
 	"gorm.io/driver/postgres"
@@ -21,20 +23,25 @@ func Init(cfg *conf.DatabaseConfig) error {
 	var dialector gorm.Dialector
 
 	gormConfig := &gorm.Config{
-		Logger: logger.Default.LogMode(logger.Info),
+		Logger: logger.Default.LogMode(logger.Warn),
 	}
 
 	switch cfg.Driver {
 	case "mysql":
-		dsn := fmt.Sprintf("%s:%s@tcp(%s:%d)/%s?charset=utf8mb4&parseTime=True&loc=Local",
-			cfg.User, cfg.Password, cfg.Host, cfg.Port, cfg.DBName)
-		dialector = mysql.Open(dsn)
+		dialector = mysql.Open(cfg.DSN())
 	case "postgres":
-		dsn := fmt.Sprintf("host=%s port=%d user=%s password=%s dbname=%s sslmode=%s",
-			cfg.Host, cfg.Port, cfg.User, cfg.Password, cfg.DBName, cfg.SSLMode)
-		dialector = postgres.Open(dsn)
+		dialector = postgres.Open(cfg.DSN())
 	case "sqlite":
-		dialector = sqlite.Open(cfg.DBName)
+		if cfg.DBName != "" && cfg.DBName != ":memory:" {
+			if err := os.MkdirAll(filepath.Dir(cfg.DBName), 0o750); err != nil {
+				return fmt.Errorf("create sqlite dir: %w", err)
+			}
+		}
+		dsn := cfg.DBName
+		if dsn != ":memory:" {
+			dsn = dsn + "?_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)&_pragma=foreign_keys(1)"
+		}
+		dialector = sqlite.Open(dsn)
 	default:
 		return fmt.Errorf("unsupported database driver: %s", cfg.Driver)
 	}
@@ -49,16 +56,24 @@ func Init(cfg *conf.DatabaseConfig) error {
 		if err != nil {
 			return fmt.Errorf("failed to get sql.DB: %w", err)
 		}
-
 		sqlDB.SetMaxIdleConns(10)
 		sqlDB.SetMaxOpenConns(100)
 		sqlDB.SetConnMaxLifetime(time.Hour)
 	}
 
-	logx.Info("Database connected successfully", "driver", cfg.Driver)
+	logx.Info("database connected", "driver", cfg.Driver, "db", cfg.DBName)
 
-	// AutoMigrate keeps the schema in sync with the models.
-	if err := DB.AutoMigrate(&model.AuditLog{}, &model.Router{}, &model.JobRun{}); err != nil {
+	if err := DB.AutoMigrate(
+		&model.AuditLog{},
+		&model.Router{},
+		&model.JobRun{},
+		&model.AgentEnrollmentToken{},
+		&model.Agent{},
+		&model.TelemetrySample{},
+		&model.LLMConfig{},
+		&model.ChatSession{},
+		&model.ChatMessage{},
+	); err != nil {
 		return fmt.Errorf("auto-migrate: %w", err)
 	}
 

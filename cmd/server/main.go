@@ -1,35 +1,23 @@
 package main
 
 import (
-	"context"
+	"flag"
 	"fmt"
 	"os"
-	"os/signal"
-	"syscall"
 
-	"github.com/oekit/concurrency/async"
 	"github.com/zy84338719/ikuai-tools-service/cmd/server/bootstrap"
-	"github.com/zy84338719/ikuai-tools-service/internal/pkg/logger"
 )
 
 func main() {
-	h, err := bootstrap.Bootstrap()
-	if err != nil {
-		fmt.Printf("Bootstrap failed: %v\n", err)
+	defaultCfg := os.Getenv("CONFIG_PATH")
+	if defaultCfg == "" {
+		defaultCfg = "configs/config.yaml"
+	}
+	cfgPath := flag.String("config", defaultCfg, "path to YAML configuration file")
+	flag.Parse()
+
+	if err := bootstrap.Run(*cfgPath); err != nil {
+		fmt.Fprintf(os.Stderr, "ikuai-tools-service exited with error: %v\n", err)
 		os.Exit(1)
 	}
-	defer bootstrap.Cleanup()
-
-	async.GoSafe(func() {
-		logger.Info("Server starting...")
-		h.Spin()
-	})
-
-	quit := make(chan os.Signal, 1)
-	signal.Notify(quit, syscall.SIGINT, syscall.SIGTERM)
-	<-quit
-
-	logger.Info("Shutting down server...")
-	h.Shutdown(context.Background())
-	logger.Info("Server stopped")
 }

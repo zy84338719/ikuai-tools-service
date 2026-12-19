@@ -2,7 +2,7 @@ package router
 
 import (
 	"context"
-	"errors"
+	stderrors "errors"
 	"strings"
 
 	"github.com/zy84338719/ikuai-tools-service/internal/repo/db/dao"
@@ -12,6 +12,8 @@ import (
 
 type CreateRouterReq struct {
 	Name     string `json:"name"`
+	Mode     string `json:"mode"` // direct | agent (defaults to direct)
+	AgentID  string `json:"agent_id"`
 	BaseURL  string `json:"base_url"`
 	Token    string `json:"token"`
 	Insecure *bool  `json:"insecure"`
@@ -20,6 +22,8 @@ type CreateRouterReq struct {
 }
 
 type UpdateRouterReq struct {
+	Mode     string `json:"mode"`
+	AgentID  string `json:"agent_id"`
 	BaseURL  string `json:"base_url"`
 	Token    string `json:"token"` // empty = keep existing
 	Insecure *bool  `json:"insecure"`
@@ -49,8 +53,8 @@ func (s *Service) List(ctx context.Context) ([]*model.RouterResp, error) {
 func (s *Service) GetByName(ctx context.Context, name string) (*model.RouterResp, error) {
 	r, err := s.repo.GetByName(ctx, name)
 	if err != nil {
-		if errors.Is(err, gorm.ErrRecordNotFound) {
-			return nil, errors.New("router not found")
+		if stderrors.Is(err, gorm.ErrRecordNotFound) {
+			return nil, stderrors.New("router not found")
 		}
 		return nil, err
 	}
@@ -59,15 +63,32 @@ func (s *Service) GetByName(ctx context.Context, name string) (*model.RouterResp
 
 func (s *Service) Create(ctx context.Context, req *CreateRouterReq) (*model.RouterResp, error) {
 	name := strings.TrimSpace(req.Name)
-	if name == "" || req.BaseURL == "" || req.Token == "" {
-		return nil, errors.New("name, base_url and token are required")
+	mode := strings.ToLower(strings.TrimSpace(req.Mode))
+	if mode == "" {
+		mode = model.RouterModeDirect
 	}
+	if mode != model.RouterModeDirect && mode != model.RouterModeAgent {
+		return nil, stderrors.New("mode must be direct or agent")
+	}
+	if name == "" {
+		return nil, stderrors.New("name is required")
+	}
+	if mode == model.RouterModeDirect && (strings.TrimSpace(req.BaseURL) == "" || strings.TrimSpace(req.Token) == "") {
+		return nil, stderrors.New("base_url and token are required for direct routers")
+	}
+
 	m := &model.Router{
 		Name:    name,
-		BaseURL: req.BaseURL,
-		Token:   req.Token,
+		Mode:    mode,
+		AgentID: strings.TrimSpace(req.AgentID),
+		BaseURL: strings.TrimSpace(req.BaseURL),
 		Comment: req.Comment,
 		Status:  1,
+	}
+	if strings.TrimSpace(req.Token) != "" {
+		if err := m.SetPlainToken(req.Token); err != nil {
+			return nil, err
+		}
 	}
 	if req.Insecure != nil {
 		m.Insecure = *req.Insecure
@@ -88,16 +109,24 @@ func (s *Service) Create(ctx context.Context, req *CreateRouterReq) (*model.Rout
 func (s *Service) Update(ctx context.Context, name string, req *UpdateRouterReq) (*model.RouterResp, error) {
 	r, err := s.repo.GetByName(ctx, name)
 	if err != nil {
-		if errors.Is(err, gorm.ErrRecordNotFound) {
-			return nil, errors.New("router not found")
+		if stderrors.Is(err, gorm.ErrRecordNotFound) {
+			return nil, stderrors.New("router not found")
 		}
 		return nil, err
 	}
-	if req.BaseURL != "" {
-		r.BaseURL = req.BaseURL
+	if req.Mode != "" {
+		r.Mode = strings.ToLower(strings.TrimSpace(req.Mode))
 	}
-	if req.Token != "" { // empty keeps the existing token
-		r.Token = req.Token
+	if req.AgentID != "" {
+		r.AgentID = strings.TrimSpace(req.AgentID)
+	}
+	if req.BaseURL != "" {
+		r.BaseURL = strings.TrimSpace(req.BaseURL)
+	}
+	if strings.TrimSpace(req.Token) != "" {
+		if err := r.SetPlainToken(req.Token); err != nil {
+			return nil, err
+		}
 	}
 	if req.Insecure != nil {
 		r.Insecure = *req.Insecure
@@ -120,17 +149,25 @@ func (s *Service) Update(ctx context.Context, name string, req *UpdateRouterReq)
 func (s *Service) Delete(ctx context.Context, name string) error {
 	r, err := s.repo.GetByName(ctx, name)
 	if err != nil {
-		if errors.Is(err, gorm.ErrRecordNotFound) {
-			return errors.New("router not found")
+		if stderrors.Is(err, gorm.ErrRecordNotFound) {
+			return stderrors.New("router not found")
 		}
 		return err
 	}
 	return s.repo.Delete(ctx, r.ID)
 }
 
-// AllForManager returns enabled routers (with tokens) so the Manager registry
-// can construct clients. This is the bridge between the CRUD layer and the
-// connection layer.
+// AllForManager returns enabled routers with decrypted tokens so the Registry
+// can initialize Direct or Agent managers.
 func (s *Service) AllForManager(ctx context.Context) ([]model.Router, error) {
-	return s.repo.ListEnabled(ctx)
+	rs, err := s.repo.ListEnabled(ctx)
+	if err != nil {
+		return nil, err
+	}
+	for i := range rs {
+		if plain, err := rs[i].PlainToken(); err == nil {
+			rs[i].Token = plain
+		}
+	}
+	return rs, nil
 }

@@ -1,39 +1,31 @@
-# Build the ikuai-tools-service image.
-#
-# All dependencies resolve from the module proxy at published versions
-# (ikuai-api v1.3.0, ikuai_exporter v1.0.1, oekit) — a plain single-repo build:
-#
-#   docker build -t ikuai-tools-service .
+# Multi-stage production Dockerfile for ikuai-tools-service
+# Build from parent directory containing both ikuai-tools-service, ikuai-agent, and ikuai-frontend:
+#   docker build -f ikuai-tools-service/Dockerfile -t ikuai-tools-service:latest .
 
-FROM golang:1.25-alpine AS builder
+FROM node:22-alpine AS frontend
+WORKDIR /src/ikuai-frontend
+COPY ikuai-frontend/package.json ikuai-frontend/package-lock.json ./
+RUN npm ci --registry=https://registry.npmmirror.com
+COPY ikuai-frontend/ ./
+RUN npm run build
 
+FROM golang:1.26-alpine AS backend
 WORKDIR /src
-
-RUN apk add --no-cache git
-
-COPY go.mod go.sum ./
+COPY ikuai-agent/go.mod ikuai-agent/go.sum ./ikuai-agent/
+COPY ikuai-agent/ ./ikuai-agent/
+COPY ikuai-tools-service/go.mod ikuai-tools-service/go.sum ./ikuai-tools-service/
+WORKDIR /src/ikuai-tools-service
 RUN go mod download
+COPY ikuai-tools-service/ ./
+RUN CGO_ENABLED=0 GOOS=linux go build -ldflags="-s -w" -o /out/ikuai-tools-service ./cmd/server
 
-COPY . .
-
-RUN CGO_ENABLED=0 GOOS=linux go build -ldflags="-s -w" -o /out/server ./cmd/server
-
-# --- runtime image ---
-FROM alpine:latest
-
+FROM alpine:3.21
+RUN apk add --no-cache ca-certificates tzdata
 WORKDIR /app
-
-RUN apk --no-cache add ca-certificates tzdata
-
-COPY --from=builder /out/server ./server
-# Ship the example config so the container runs out of the box; mount a real
-# config.yaml at /app/configs/config.yaml (or set CONFIG_PATH) in production.
-COPY configs/config.yaml.example ./configs/config.yaml.example
-
-# API port (default 9997) and the embedded Prometheus exporter port (9100).
-EXPOSE 9997 9100
-
-# The service reads CONFIG_PATH to find its config; default to the shipped example.
-ENV CONFIG_PATH=/app/configs/config.yaml.example
-
-ENTRYPOINT ["./server"]
+COPY --from=backend /out/ikuai-tools-service /usr/local/bin/ikuai-tools-service
+COPY --from=frontend /src/ikuai-frontend/dist /app/web/dist
+COPY ikuai-tools-service/configs/config.yaml.example /app/configs/config.yaml
+VOLUME ["/app/data"]
+EXPOSE 9997 9898 9100
+ENTRYPOINT ["/usr/local/bin/ikuai-tools-service"]
+CMD ["-config", "/app/configs/config.yaml"]

@@ -28,10 +28,12 @@ logs/
 # Local config — copy configs/config.yaml.example and fill in credentials
 configs/config.yaml
 
-# SQLite database
+# SQLite database & local runtime data/keys
+data/
 *.db
 *.db-shm
 *.db-wal
+.master.key
 
 # Local dev workspace (published deps live in go.mod)
 go.work

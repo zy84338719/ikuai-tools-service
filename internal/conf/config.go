@@ -1,55 +1,72 @@
 package conf
 
 import (
-	"fmt"
 	"net/url"
+	"os"
 	"strings"
 
-	"github.com/spf13/viper"
+	"github.com/oekit/core/config"
+	"github.com/oekit/pkg/errors"
+	"fmt"
 )
 
+// Config holds the full service configuration loaded via oekit/core/config.
 type Config struct {
-	Server   ServerConfig   `mapstructure:"server"`
-	Database DatabaseConfig `mapstructure:"database"`
-	Redis    RedisConfig    `mapstructure:"redis"`
-	Log      LogConfig      `mapstructure:"log"`
-	App      AppConfig      `mapstructure:"app"`
-	IKuai    IKuaiConfig    `mapstructure:"ikuai"`
-	Metrics  MetricsConfig  `mapstructure:"metrics"`
-	Jobs     JobsConfig     `mapstructure:"jobs"`
-	Auth     AuthConfig     `mapstructure:"auth"`
+	Server       ServerConfig       `yaml:"server" json:"server"`
+	AgentGateway AgentGatewayConfig `yaml:"agent_gateway" json:"agent_gateway"`
+	Database     DatabaseConfig     `yaml:"database" json:"database"`
+	Redis        RedisConfig        `yaml:"redis" json:"redis"`
+	Log          LogConfig          `yaml:"log" json:"log"`
+	App          AppConfig          `yaml:"app" json:"app"`
+	IKuai        IKuaiConfig        `yaml:"ikuai" json:"ikuai"`
+	Metrics      MetricsConfig      `yaml:"metrics" json:"metrics"`
+	Jobs         JobsConfig         `yaml:"jobs" json:"jobs"`
+	Auth         AuthConfig         `yaml:"auth" json:"auth"`
+	Crypto       CryptoConfig       `yaml:"crypto" json:"crypto"`
+	Web          WebConfig          `yaml:"web" json:"web"`
 }
 
 type ServerConfig struct {
-	Host         string `mapstructure:"host"`
-	Port         int    `mapstructure:"port"`
-	Mode         string `mapstructure:"mode"` // "release" | "debug"
-	ReadTimeout  int    `mapstructure:"read_timeout"`
-	WriteTimeout int    `mapstructure:"write_timeout"`
-	// CORSOrigins is a comma-separated allowlist for the Access-Control-Allow-
-	// Origin response header. "*" (the default) allows any origin — fine for a
-	// trusted LAN but should be narrowed for any non-isolated deployment.
-	CORSOrigins []string `mapstructure:"cors_origins"`
+	Host         string   `yaml:"host" default:"0.0.0.0"`
+	Port         int      `yaml:"port" default:"9997" range:"[1,65535]"`
+	Mode         string   `yaml:"mode" default:"debug" options:"debug,release"`
+	ReadTimeout  int      `yaml:"read_timeout" default:"30"`
+	WriteTimeout int      `yaml:"write_timeout" default:"30"`
+	CORSOrigins  []string `yaml:"cors_origins"`
+}
+
+// AgentGatewayConfig configures the CloudWeGo Kitex bidirectional streaming
+// endpoint that cross-network ikuai-agent instances dial into.
+type AgentGatewayConfig struct {
+	Enabled                 bool   `yaml:"enabled" default:"true"`
+	Host                    string `yaml:"host" default:"0.0.0.0"`
+	Port                    int    `yaml:"port" default:"9898" range:"[1,65535]"`
+	ServiceName             string `yaml:"service_name" default:"ikuai-agent-gateway"`
+	Insecure                bool   `yaml:"insecure" default:"true"`
+	TLSCert                 string `yaml:"tls_cert"`
+	TLSKey                  string `yaml:"tls_key"`
+	DefaultReportInterval   int    `yaml:"default_report_interval_sec" default:"15"`
+	ViewerReportInterval    int    `yaml:"viewer_report_interval_sec" default:"5"`
+	TelemetryRetentionDays  int    `yaml:"telemetry_retention_days" default:"7"`
+	RPCTimeoutSec           int    `yaml:"rpc_timeout_sec" default:"20"`
 }
 
 type DatabaseConfig struct {
-	Driver   string `mapstructure:"driver"`
-	Host     string `mapstructure:"host"`
-	Port     int    `mapstructure:"port"`
-	User     string `mapstructure:"user"`
-	Password string `mapstructure:"password"`
-	DBName   string `mapstructure:"db_name"`
-	SSLMode  string `mapstructure:"ssl_mode"`
+	Driver   string `yaml:"driver" default:"sqlite" options:"sqlite,mysql,postgres"`
+	Host     string `yaml:"host" default:"localhost"`
+	Port     int    `yaml:"port" default:"3306"`
+	User     string `yaml:"user" default:"root"`
+	Password string `yaml:"password"`
+	DBName   string `yaml:"db_name" default:"data/ikuai-tools-service.db"`
+	SSLMode  string `yaml:"ssl_mode" default:"disable"`
 }
 
 func (c *DatabaseConfig) DSN() string {
 	switch c.Driver {
 	case "mysql":
-		return fmt.Sprintf("%s:%s@tcp(%s:%d)/%s?charset=utf8mb4&parseTime=True&loc=Local",
-			c.User, c.Password, c.Host, c.Port, c.DBName)
+		return c.User + ":" + c.Password + "@tcp(" + c.Host + ":" + itoa(c.Port) + ")/" + c.DBName + "?charset=utf8mb4&parseTime=True&loc=Local"
 	case "postgres":
-		return fmt.Sprintf("host=%s port=%d user=%s password=%s dbname=%s sslmode=%s",
-			c.Host, c.Port, c.User, c.Password, c.DBName, c.SSLMode)
+		return "host=" + c.Host + " port=" + itoa(c.Port) + " user=" + c.User + " password=" + c.Password + " dbname=" + c.DBName + " sslmode=" + c.SSLMode
 	case "sqlite":
 		return c.DBName
 	default:
@@ -58,70 +75,74 @@ func (c *DatabaseConfig) DSN() string {
 }
 
 type RedisConfig struct {
-	Host     string `mapstructure:"host"`
-	Port     int    `mapstructure:"port"`
-	Password string `mapstructure:"password"`
-	DB       int    `mapstructure:"db"`
+	Enabled  bool   `yaml:"enabled" default:"false"`
+	Host     string `yaml:"host" default:"localhost"`
+	Port     int    `yaml:"port" default:"6379"`
+	Password string `yaml:"password"`
+	DB       int    `yaml:"db" default:"0"`
 }
 
 func (c *RedisConfig) Addr() string {
-	return fmt.Sprintf("%s:%d", c.Host, c.Port)
+	return c.Host + ":" + itoa(c.Port)
 }
 
 type LogConfig struct {
-	Level      string `mapstructure:"level"`
-	Filename   string `mapstructure:"filename"`
-	MaxSize    int    `mapstructure:"max_size"`
-	MaxBackups int    `mapstructure:"max_backups"`
-	MaxAge     int    `mapstructure:"max_age"`
-	Compress   bool   `mapstructure:"compress"`
+	Level      string `yaml:"level" default:"info" options:"debug,info,warn,error"`
+	Filename   string `yaml:"filename"`
+	MaxSize    int    `yaml:"max_size" default:"100"`
+	MaxBackups int    `yaml:"max_backups" default:"10"`
+	MaxAge     int    `yaml:"max_age" default:"30"`
+	Compress   bool   `yaml:"compress" default:"true"`
 }
 
 type AppConfig struct {
-	Name    string `mapstructure:"name"`
-	Version string `mapstructure:"version"`
+	Name    string `yaml:"name" default:"ikuai-tools-service"`
+	Version string `yaml:"version" default:"2.0.0"`
 }
 
 type IKuaiConfig struct {
-	BaseURL  string `mapstructure:"base_url"`
-	Token    string `mapstructure:"token"`    // v4 REST personal API token (系统设置 → 个人令牌)
-	Insecure bool   `mapstructure:"insecure"` // skip TLS verification (default true, self-signed certs)
-	Timeout  int    `mapstructure:"timeout"`
-	// Username/Password kept for backward-compat with old config files; the v4-only
-	// SDK ignores them. If Token is empty, Init will log a warning.
-	Username string `mapstructure:"username"`
-	Password string `mapstructure:"password"`
+	BaseURL  string `yaml:"base_url"`
+	Token    string `yaml:"token"`
+	Insecure bool   `yaml:"insecure" default:"true"`
+	Timeout  int    `yaml:"timeout" default:"30"`
+	Username string `yaml:"username"`
+	Password string `yaml:"password"`
 }
 
 type MetricsConfig struct {
-	Enabled   bool   `mapstructure:"enabled"`
-	Namespace string `mapstructure:"namespace"`
-	Path      string `mapstructure:"path"`
-	Port      int    `mapstructure:"port"` // default 9100
+	Enabled   bool   `yaml:"enabled" default:"true"`
+	Namespace string `yaml:"namespace" default:"ikuai"`
+	Path      string `yaml:"path" default:"/metrics"`
+	Port      int    `yaml:"port" default:"9100"`
 }
 
-// AuthConfig controls API authentication. When APIKey is empty the service
-// runs unauthenticated (convenient for trusted LANs); set it to require every
-// non-public request to carry Authorization: Bearer <key> or X-API-Key: <key>.
 type AuthConfig struct {
-	APIKey string `mapstructure:"api_key"` // static API key; empty = auth disabled
-	// Realm is the WWW-Authenticate realm returned on 401.
-	Realm string `mapstructure:"realm"`
+	APIKey string `yaml:"api_key"`
+	Realm  string `yaml:"realm" default:"ikuai-tools-service"`
+}
+
+type CryptoConfig struct {
+	MasterKey    string `yaml:"master_key" env:"IKUAI_MASTER_KEY"`
+	MasterKeyFile string `yaml:"master_key_file" default:"data/.master.key"`
+}
+
+type WebConfig struct {
+	// StaticDir optionally points to ikuai-frontend/dist; when empty, the server
+	// also checks ./web/dist and ./ikuai-frontend/dist automatically.
+	StaticDir string `yaml:"static_dir" default:""`
 }
 
 type JobsConfig struct {
-	SkipStart    bool                     `mapstructure:"skip_start"`
-	GhProxy      string                   `mapstructure:"gh_proxy"`
-	MaxPerRecord MaxPerRecordConfig       `mapstructure:"max_per_record"`
-	CustomISP    []CronCustomISPConfig    `mapstructure:"custom_isp"`
-	StreamDomain []CronStreamDomainConfig `mapstructure:"stream_domain"`
+	SkipStart    bool                     `yaml:"skip_start"`
+	GhProxy      string                   `yaml:"gh_proxy"`
+	MaxPerRecord MaxPerRecordConfig       `yaml:"max_per_record"`
+	CustomISP    []CronCustomISPConfig    `yaml:"custom_isp"`
+	StreamDomain []CronStreamDomainConfig `yaml:"stream_domain"`
 }
 
-// MaxPerRecordConfig controls the maximum number of entries per iKuai rule record.
-// These match the limits used by ikuai-bypass and the iKuai router firmware.
 type MaxPerRecordConfig struct {
-	ISP    int `mapstructure:"isp"`    // default 5000
-	Domain int `mapstructure:"domain"` // default 1000
+	ISP    int `yaml:"isp" default:"5000"`
+	Domain int `yaml:"domain" default:"1000"`
 }
 
 func (c *MaxPerRecordConfig) ISPLimit() int {
@@ -139,14 +160,13 @@ func (c *MaxPerRecordConfig) DomainLimit() int {
 }
 
 type CronCustomISPConfig struct {
-	Cron    string   `mapstructure:"cron"`
-	Tag     string   `mapstructure:"tag"`
-	Name    string   `mapstructure:"name"`    // legacy alias for Tag
-	Url     []string `mapstructure:"url"`
-	Comment string   `mapstructure:"comment"` // written as chunk comment (auto-generated if empty)
+	Cron    string   `yaml:"cron"`
+	Tag     string   `yaml:"tag"`
+	Name    string   `yaml:"name"`
+	Url     []string `yaml:"url"`
+	Comment string   `yaml:"comment"`
 }
 
-// GetTag returns the effective tag, falling back to Name for backward compatibility.
 func (c *CronCustomISPConfig) GetTag() string {
 	if c.Tag != "" {
 		return c.Tag
@@ -155,16 +175,15 @@ func (c *CronCustomISPConfig) GetTag() string {
 }
 
 type CronStreamDomainConfig struct {
-	Cron               string   `mapstructure:"cron"`
-	Tag                string   `mapstructure:"tag"`
-	Interface          []string `mapstructure:"interface"`
-	Url                []string `mapstructure:"url"`
-	SrcAddr            string   `mapstructure:"src_addr"`
-	SrcAddrOptIpGroup  string   `mapstructure:"src_addr_opt_ipgroup"` // IP group name used as src filter
-	Comment            string   `mapstructure:"comment"`              // legacy; Tag is preferred
+	Cron               string   `yaml:"cron"`
+	Tag                string   `yaml:"tag"`
+	Interface          []string `yaml:"interface"`
+	Url                []string `yaml:"url"`
+	SrcAddr            string   `yaml:"src_addr"`
+	SrcAddrOptIpGroup  string   `yaml:"src_addr_opt_ipgroup"`
+	Comment            string   `yaml:"comment"`
 }
 
-// GetTag returns the effective tag, falling back to Comment for backward compatibility.
 func (c *CronStreamDomainConfig) GetTag() string {
 	if c.Tag != "" {
 		return c.Tag
@@ -174,92 +193,122 @@ func (c *CronStreamDomainConfig) GetTag() string {
 
 var GlobalConfig *Config
 
+// Init loads config from path using oekit/core/config and applies env overrides.
 func Init(configPath string) error {
-	viper.SetConfigFile(configPath)
-	viper.SetConfigType("yaml")
-
-	viper.AutomaticEnv()
-
-	if err := viper.ReadInConfig(); err != nil {
-		return fmt.Errorf("failed to read config file: %w", err)
+	cfg := Default()
+	if configPath != "" {
+		if _, err := os.Stat(configPath); err == nil {
+			if err := config.LoadFile(configPath, cfg); err != nil {
+				return errors.Wrap(err, "load config file")
+			}
+		}
 	}
-
-	GlobalConfig = &Config{}
-	if err := viper.Unmarshal(GlobalConfig); err != nil {
-		return fmt.Errorf("failed to unmarshal config: %w", err)
+	if err := config.ApplyEnvOverlay(cfg); err != nil {
+		return errors.Wrap(err, "apply env overlay")
 	}
-	return GlobalConfig.Validate()
+	if err := cfg.Validate(); err != nil {
+		return err
+	}
+	GlobalConfig = cfg
+	return nil
 }
 
-// Validate checks that critical config values are sensible.
+// Default returns a ready-to-run local development configuration (SQLite, debug mode).
+func Default() *Config {
+	return &Config{
+		Server: ServerConfig{
+			Host:         "0.0.0.0",
+			Port:         9997,
+			Mode:         "debug",
+			ReadTimeout:  30,
+			WriteTimeout: 30,
+			CORSOrigins:  []string{"*"},
+		},
+		AgentGateway: AgentGatewayConfig{
+			Enabled:                true,
+			Host:                   "0.0.0.0",
+			Port:                   9898,
+			ServiceName:            "ikuai-agent-gateway",
+			Insecure:               true,
+			DefaultReportInterval:  15,
+			ViewerReportInterval:   5,
+			TelemetryRetentionDays: 7,
+			RPCTimeoutSec:          20,
+		},
+		Database: DatabaseConfig{
+			Driver:  "sqlite",
+			DBName:  "data/ikuai-tools-service.db",
+			Host:    "localhost",
+			Port:    3306,
+			SSLMode: "disable",
+		},
+		Redis: RedisConfig{
+			Enabled: false,
+			Host:    "localhost",
+			Port:    6379,
+		},
+		Log: LogConfig{
+			Level: "info",
+		},
+		App: AppConfig{
+			Name:    "ikuai-tools-service",
+			Version: "2.0.0",
+		},
+		IKuai: IKuaiConfig{
+			Insecure: true,
+			Timeout:  30,
+		},
+		Metrics: MetricsConfig{
+			Enabled:   false,
+			Namespace: "ikuai",
+			Path:      "/metrics",
+			Port:      9100,
+		},
+		Auth: AuthConfig{
+			Realm: "ikuai-tools-service",
+		},
+		Crypto: CryptoConfig{
+			MasterKeyFile: "data/.master.key",
+		},
+	}
+}
+
 func (c *Config) Validate() error {
 	if c.Server.Port < 1 || c.Server.Port > 65535 {
-		return fmt.Errorf("server.port %d is out of range (1-65535)", c.Server.Port)
+		return errors.New(fmt.Sprintf("server.port %d is out of range", c.Server.Port))
 	}
-	// In release mode the API exposes mutating endpoints (router CRUD, rule
-	// edits, sync triggers), so an empty API key is rejected to avoid leaving
-	// the service open. Debug mode keeps the no-auth default for convenience.
+	if c.AgentGateway.Enabled && (c.AgentGateway.Port < 1 || c.AgentGateway.Port > 65535) {
+		return errors.New(fmt.Sprintf("agent_gateway.port %d is out of range", c.AgentGateway.Port))
+	}
 	if c.Server.Mode == "release" && c.Auth.APIKey == "" {
-		return fmt.Errorf("auth.api_key is required in release mode (set a key, or use mode: debug to allow no-auth)")
+		return errors.New("auth.api_key is required in release mode")
 	}
 	if c.IKuai.BaseURL != "" {
 		if u, err := url.Parse(c.IKuai.BaseURL); err != nil || !strings.HasPrefix(u.Scheme, "http") {
-			return fmt.Errorf("ikuai.base_url %q is not a valid HTTP URL", c.IKuai.BaseURL)
-		}
-	}
-	for i, job := range c.Jobs.CustomISP {
-		if job.GetTag() == "" {
-			return fmt.Errorf("jobs.custom_isp[%d]: tag is required", i)
-		}
-		if job.Cron == "" {
-			return fmt.Errorf("jobs.custom_isp[%d]: cron is required", i)
-		}
-	}
-	for i, job := range c.Jobs.StreamDomain {
-		if job.GetTag() == "" {
-			return fmt.Errorf("jobs.stream_domain[%d]: tag is required", i)
-		}
-		if job.Cron == "" {
-			return fmt.Errorf("jobs.stream_domain[%d]: cron is required", i)
+			return errors.New(fmt.Sprintf("ikuai.base_url %q is not a valid HTTP URL", c.IKuai.BaseURL))
 		}
 	}
 	return nil
 }
 
-func InitWithDefault() error {
-	viper.SetDefault("server.host", "0.0.0.0")
-	viper.SetDefault("server.port", 8888)
-	viper.SetDefault("server.mode", "debug")
-	viper.SetDefault("server.read_timeout", 30)
-	viper.SetDefault("server.write_timeout", 30)
-	// cors_origins defaults to empty (= allow any); set in config to narrow.
-	viper.SetDefault("database.driver", "mysql")
-	viper.SetDefault("database.host", "localhost")
-	viper.SetDefault("database.port", 3306)
-	viper.SetDefault("database.ssl_mode", "disable")
-	viper.SetDefault("redis.host", "localhost")
-	viper.SetDefault("redis.port", 6379)
-	viper.SetDefault("redis.db", 0)
-	viper.SetDefault("log.level", "info")
-	viper.SetDefault("log.max_size", 100)
-	viper.SetDefault("log.max_backups", 10)
-	viper.SetDefault("log.max_age", 30)
-	viper.SetDefault("log.compress", true)
-	viper.SetDefault("app.name", "ikuai-tools-service")
-	viper.SetDefault("app.version", "1.0.0")
-	viper.SetDefault("ikuai.base_url", "https://192.168.1.1")
-	viper.SetDefault("ikuai.token", "")
-	viper.SetDefault("ikuai.insecure", true)
-	viper.SetDefault("ikuai.timeout", 30)
-	viper.SetDefault("metrics.enabled", true)
-	viper.SetDefault("metrics.namespace", "ikuai")
-	viper.SetDefault("metrics.path", "/metrics")
-	viper.SetDefault("metrics.port", 9100)
-	viper.SetDefault("auth.realm", "ikuai-tools-service")
-
-	GlobalConfig = &Config{}
-	if err := viper.Unmarshal(GlobalConfig); err != nil {
-		return fmt.Errorf("failed to unmarshal config: %w", err)
+func itoa(n int) string {
+	if n == 0 {
+		return "0"
 	}
-	return GlobalConfig.Validate()
+	var b [20]byte
+	i := len(b)
+	neg := n < 0
+	if neg {
+		n = -n
+	}
+	for n > 0 {
+		i--
+		b[i] = byte('0' + n%10)
+		n /= 10
+	}
+	if neg {
+		i--
+		b[i] = '-'
+	}
+	return string(b[i:])
 }

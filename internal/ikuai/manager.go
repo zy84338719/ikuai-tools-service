@@ -3,71 +3,107 @@ package ikuai
 import (
 	"context"
 	"encoding/json"
-	"errors"
+	stderrors "errors"
 	"fmt"
+	"strings"
 	"sync"
 	"time"
 
+	"github.com/oekit/concurrency/breaker"
+	"github.com/oekit/logx"
+	"github.com/oekit/pkg/urlguard"
 	ikuaiapi "github.com/zy84338719/ikuai-api"
 	"github.com/zy84338719/ikuai-api/service"
 	"github.com/zy84338719/ikuai-tools-service/internal/conf"
 	"github.com/zy84338719/ikuai-tools-service/internal/pkg/logger"
 )
 
-// ErrRouterNotFound is returned when no manager is registered for a name.
-var ErrRouterNotFound = errors.New("ikuai router not found")
+var (
+	ErrRouterNotFound = stderrors.New("ikuai router not found")
+	ErrNotConnected   = stderrors.New("ikuai client not connected")
+)
 
-// ErrNotConnected is returned when the named router has no usable client.
-var ErrNotConnected = errors.New("ikuai client not connected")
-
-// Manager wraps one v4-only SDK client for a single router.
-type Manager struct {
-	name   string
-	client *ikuaiapi.Client
-	api    *service.APIClient
+// AgentDispatcher is the bridge interface implemented by internal/agenthub so
+// ikuai.Manager can transparently proxy HTTP calls over a Kitex bidi-stream.
+type AgentDispatcher interface {
+	CallRPC(
+		ctx context.Context,
+		agentID string,
+		method string,
+		path string,
+		query map[string]string,
+		body any,
+		timeoutMs int32,
+		dryRun bool,
+	) (json.RawMessage, error)
+	IsAgentOnline(agentID string) bool
 }
 
-// Registry holds the set of managers, one per configured router. It replaces
-// the old global single-instance Manager. The zero value is not usable; build
-// one with NewRegistry and populate via Add/Reload.
+var (
+	dispatcherMu sync.RWMutex
+	dispatcher   AgentDispatcher
+)
+
+// SetAgentDispatcher registers the global AgentHub dispatcher.
+func SetAgentDispatcher(d AgentDispatcher) {
+	dispatcherMu.Lock()
+	dispatcher = d
+	dispatcherMu.Unlock()
+}
+
+func getAgentDispatcher() AgentDispatcher {
+	dispatcherMu.RLock()
+	defer dispatcherMu.RUnlock()
+	return dispatcher
+}
+
+// Manager wraps either a direct v4 SDK client or an Agent-backed router reference.
+type Manager struct {
+	name    string
+	mode    string // "direct" | "agent"
+	agentID string
+	client  *ikuaiapi.Client
+	api     *service.APIClient
+	breaker breaker.Breaker
+}
+
+// Registry holds the set of managers, one per configured router.
 type Registry struct {
 	mu       sync.RWMutex
 	managers map[string]*Manager
-	default_ string // name used when a caller doesn't specify one (legacy Get())
+	default_ string
 }
 
 var globalRegistry = &Registry{managers: map[string]*Manager{}}
 
-// GetRegistry returns the process-wide registry.
 func GetRegistry() *Registry { return globalRegistry }
 
-// Get returns the default manager (the first registered one), or nil. Kept for
-// backward compatibility with code that does not (yet) address a specific
-// router, e.g. the metrics collector.
-func Get() *Manager {
-	return globalRegistry.Default()
-}
+func Get() *Manager { return globalRegistry.Default() }
 
-// Init bootstraps the registry from config. It seeds a "default" router from
-// the legacy single-router ikuai config block (if a token is set) so existing
-// deployments keep working, then loads any ikuai.routers entries.
+// Init seeds the registry from the legacy single-router config block if token is set.
 func Init(cfg *conf.IKuaiConfig) error {
 	if cfg.Token != "" {
-		m, err := buildManager("default", cfg.BaseURL, cfg.Token, cfg.Insecure, cfg.Timeout)
+		m, err := buildDirectManager("default", cfg.BaseURL, cfg.Token, cfg.Insecure, cfg.Timeout)
 		if err != nil {
 			return fmt.Errorf("init default router: %w", err)
 		}
 		globalRegistry.Add("default", m)
-		logger.Info("iKuai default router connected (v4 token mode)")
+		logger.Info("iKuai default router connected", "mode", "direct")
 	}
-	// Routers configured in the DB or via ikuai.routers are loaded later by
-	// ReloadFromDB; config-file routers are handled by the caller.
 	return nil
 }
 
-// buildManager constructs a Manager, validates the token with one probe, and
-// starts nothing in the background (v4 is stateless).
-func buildManager(name, baseURL, token string, insecure bool, timeoutSec int) (*Manager, error) {
+var routerURLGuard = func() *urlguard.Guard {
+	g, _ := urlguard.New(urlguard.WithAllowPrivate(), urlguard.WithAllowedSchemes("http", "https"))
+	return g
+}()
+
+func buildDirectManager(name, baseURL, token string, insecure bool, timeoutSec int) (*Manager, error) {
+	baseURL = strings.TrimSpace(baseURL)
+	// Guard against SSRF exotic literals while permitting LAN RFC1918 addresses.
+	if err := routerURLGuard.CheckURL(baseURL); err != nil {
+		return nil, fmt.Errorf("invalid router base_url: %w", err)
+	}
 	timeout := time.Duration(timeoutSec) * time.Second
 	if timeout <= 0 {
 		timeout = 30 * time.Second
@@ -80,17 +116,29 @@ func buildManager(name, baseURL, token string, insecure bool, timeoutSec int) (*
 	if err != nil {
 		return nil, err
 	}
-	m := &Manager{name: name, client: client, api: service.NewAPIClient(client)}
-	// Best-effort probe; don't fail construction if the router is temporarily
-	// unreachable — the registry still serves other routers.
-	pctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-	if _, err := m.api.Monitoring().GetMonitoringSystem(pctx); err != nil {
-		logger.Error(fmt.Sprintf("ikuai router %q probe failed (continuing): %v", name, err))
-	} else {
-		logger.Info(fmt.Sprintf("ikuai router %q connected", name))
+	br := breaker.NewBreaker(
+		"ikuai:"+name,
+		breaker.WithConsecutiveFailures(5),
+		breaker.WithCooldown(15*time.Second),
+		breaker.WithProbeTimeout(20*time.Second),
+	)
+	m := &Manager{
+		name:    name,
+		mode:    "direct",
+		client:  client,
+		api:     service.NewAPIClient(client),
+		breaker: br,
 	}
 	return m, nil
+}
+
+// BuildAgentManager constructs a Manager backed by a cross-network ikuai-agent.
+func BuildAgentManager(name, agentID string) *Manager {
+	return &Manager{
+		name:    name,
+		mode:    "agent",
+		agentID: agentID,
+	}
 }
 
 // Add registers (or replaces) a manager under the given name.
@@ -103,13 +151,11 @@ func (r *Registry) Add(name string, m *Manager) {
 	r.managers[name] = m
 }
 
-// Remove unregisters a manager and closes its client.
 func (r *Registry) Remove(name string) {
 	r.mu.Lock()
 	m := r.managers[name]
 	delete(r.managers, name)
 	if r.default_ == name {
-		// pick a new default
 		r.default_ = ""
 		for n := range r.managers {
 			r.default_ = n
@@ -118,20 +164,16 @@ func (r *Registry) Remove(name string) {
 	}
 	r.mu.Unlock()
 	if m != nil {
-		// Manager.Close is nil-safe (guards a client that was never built),
-		// unlike a direct m.client.Close() which would panic.
 		m.Close()
 	}
 }
 
-// Get returns the manager for name, or nil.
 func (r *Registry) Get(name string) *Manager {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 	return r.managers[name]
 }
 
-// Default returns the default manager (first registered), or nil.
 func (r *Registry) Default() *Manager {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
@@ -141,7 +183,6 @@ func (r *Registry) Default() *Manager {
 	return r.managers[r.default_]
 }
 
-// Names returns the registered router names.
 func (r *Registry) Names() []string {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
@@ -152,16 +193,15 @@ func (r *Registry) Names() []string {
 	return out
 }
 
-// Close closes every registered client. ikuai-api v1.3.0 made Close
-// context-aware; a short timeout keeps shutdown snappy even if a router is
-// unreachable.
 func (r *Registry) Close() {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	for _, m := range r.managers {
-		_ = m.client.Close(ctx)
+		if m != nil {
+			_ = m.client.Close(ctx)
+		}
 	}
 	r.managers = map[string]*Manager{}
 	r.default_ = ""
@@ -169,18 +209,32 @@ func (r *Registry) Close() {
 
 // --- per-manager accessors ---
 
-func (m *Manager) Name() string { return m.name }
+func (m *Manager) Name() string    { return m.name }
+func (m *Manager) Mode() string    { return m.mode }
+func (m *Manager) AgentID() string { return m.agentID }
+func (m *Manager) IsAgent() bool   { return m != nil && m.mode == "agent" }
 
-// API returns the typed APIClient.
 func (m *Manager) API() *service.APIClient { return m.api }
-
-// Client returns the underlying SDK client for escape-hatch calls.
 func (m *Manager) Client() *ikuaiapi.Client { return m.client }
 
-// IsConnected reports whether the manager has a usable client.
-func (m *Manager) IsConnected() bool { return m != nil && m.api != nil }
+// IsConnected reports whether this manager can currently serve API requests.
+func (m *Manager) IsConnected() bool {
+	if m == nil {
+		return false
+	}
+	if m.mode == "agent" {
+		if m.agentID == "" {
+			return false
+		}
+		d := getAgentDispatcher()
+		if d == nil {
+			return false
+		}
+		return d.IsAgentOnline(m.agentID)
+	}
+	return m.api != nil
+}
 
-// Close releases the underlying transport.
 func (m *Manager) Close() {
 	if m != nil && m.client != nil {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -189,14 +243,77 @@ func (m *Manager) Close() {
 	}
 }
 
-// ActionCall posts a legacy /Action/call RPC request (func_name/action/param).
-//
-// A handful of iKuai features (custom_isp, stream_domain, stream_ipport,
-// conn_limit, dns static) have no v4 REST endpoint. The firmware still serves
-// the /Action/call RPC on v4, so callers can fall back to this method.
+// RawCall executes a v4 HTTP request transparently over Direct mode (with circuit
+// breaker) or via the paired cross-network ikuai-agent bidirectional stream.
+func (m *Manager) RawCall(
+	ctx context.Context,
+	method string,
+	path string,
+	params map[string]string,
+	body any,
+	dryRun bool,
+) (json.RawMessage, error) {
+	if m == nil {
+		return nil, ErrNotConnected
+	}
+	method = strings.ToUpper(strings.TrimSpace(method))
+	if method == "" {
+		method = "GET"
+	}
+
+	if m.mode == "agent" {
+		d := getAgentDispatcher()
+		if d == nil {
+			return nil, fmt.Errorf("agent hub not initialized")
+		}
+		return d.CallRPC(ctx, m.agentID, method, path, params, body, 0, dryRun)
+	}
+
+	if m.client == nil {
+		return nil, ErrNotConnected
+	}
+
+	var out json.RawMessage
+	err := m.breaker.Do(ctx, func() error {
+		callCtx := ctx
+		if dryRun {
+			b, _ := json.Marshal(map[string]any{
+				"dry_run": true,
+				"mode":    "direct",
+				"method":  method,
+				"path":    path,
+				"params":  params,
+				"body":    body,
+			})
+			out = b
+			return nil
+		}
+		var callErr error
+		switch method {
+		case "GET":
+			out, callErr = m.client.Get(callCtx, path, params)
+		case "POST":
+			out, callErr = m.client.Post(callCtx, path, body)
+		case "PUT":
+			out, callErr = m.client.Put(callCtx, path, body)
+		case "PATCH":
+			out, callErr = m.client.Patch(callCtx, path, body)
+		case "DELETE":
+			out, callErr = m.client.Delete(callCtx, path, body)
+		default:
+			return fmt.Errorf("unsupported method %s", method)
+		}
+		return callErr
+	})
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+// ActionCall posts a legacy /Action/call RPC request (supports both Direct & Agent).
 func (m *Manager) ActionCall(ctx context.Context, funcName, action string, param any) (json.RawMessage, error) {
-	client := m.Client()
-	if client == nil {
+	if m == nil {
 		return nil, ErrNotConnected
 	}
 	var paramRaw json.RawMessage
@@ -212,7 +329,8 @@ func (m *Manager) ActionCall(ctx context.Context, funcName, action string, param
 		Action   string          `json:"action"`
 		Param    json.RawMessage `json:"param"`
 	}{FuncName: funcName, Action: action, Param: paramRaw}
-	raw, err := client.Post(ctx, "/Action/call", body)
+
+	raw, err := m.RawCall(ctx, "POST", "/Action/call", nil, body, false)
 	if err != nil {
 		return nil, err
 	}
@@ -230,8 +348,7 @@ func (m *Manager) ActionCall(ctx context.Context, funcName, action string, param
 	return resp.Data, nil
 }
 
-// EnsureRouterByName resolves a manager by name (the :router_id path value),
-// returning a clear error when it is missing/disabled. Handlers use this.
+// EnsureRouterByName resolves a manager by name.
 func EnsureRouterByName(name string) (*Manager, error) {
 	m := GetRegistry().Get(name)
 	if m == nil {
@@ -240,29 +357,37 @@ func EnsureRouterByName(name string) (*Manager, error) {
 	return m, nil
 }
 
-// RouterSpec carries the fields needed to build a Manager, decoupling the
-// ikuai package from the DB model.
+// RouterSpec carries the fields needed to build a Manager.
 type RouterSpec struct {
 	Name     string
+	Mode     string // "direct" | "agent"
+	AgentID  string
 	BaseURL  string
 	Token    string
 	Insecure bool
 	Timeout  int
 }
 
-// BuildFromRouter constructs a Manager from a RouterSpec (used by handlers when
-// adding/reloading routers from the DB).
+// BuildFromRouter constructs a Manager from a RouterSpec.
 func BuildFromRouter(s RouterSpec) (*Manager, error) {
-	return buildManager(s.Name, s.BaseURL, s.Token, s.Insecure, s.Timeout)
+	if s.Mode == "agent" {
+		return BuildAgentManager(s.Name, s.AgentID), nil
+	}
+	return buildDirectManager(s.Name, s.BaseURL, s.Token, s.Insecure, s.Timeout)
 }
 
-// LoadAll loads every spec into the registry (replacing existing entries with
-// the same name). Used at startup to hydrate from the DB.
 func (r *Registry) LoadAll(specs []RouterSpec) {
 	for _, s := range specs {
-		m, err := buildManager(s.Name, s.BaseURL, s.Token, s.Insecure, s.Timeout)
+		if s.Mode == "agent" {
+			r.Add(s.Name, BuildAgentManager(s.Name, s.AgentID))
+			continue
+		}
+		if s.Token == "" || s.BaseURL == "" {
+			continue
+		}
+		m, err := BuildFromRouter(s)
 		if err != nil {
-			logger.Error(fmt.Sprintf("load router %q failed: %v", s.Name, err))
+			logx.Warn("skip router on load", "name", s.Name, "err", err)
 			continue
 		}
 		r.Add(s.Name, m)

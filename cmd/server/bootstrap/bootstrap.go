@@ -2,193 +2,340 @@ package bootstrap
 
 import (
 	"context"
+	"crypto/tls"
 	"fmt"
-	neturl "net/url"
+	"net"
 	"net/http"
 	"os"
+	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/cloudwego/hertz/pkg/app"
-	"github.com/oekit/concurrency/async"
-	mw "github.com/oekit/middleware"
 	"github.com/cloudwego/hertz/pkg/app/server"
+	kserver "github.com/cloudwego/kitex/server"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
+	"github.com/zy84338719/ikuai-agent/agentrpc/kitex_gen/agent/agentgatewayservice"
 	exportermetrics "github.com/zy84338719/ikuai_exporter/metrics"
-	hertzrouter "github.com/zy84338719/ikuai-tools-service/gen/http/router"
+	hz "github.com/oekit/hertz"
+	ekitkitex "github.com/oekit/kitex"
+	"github.com/oekit/bootstrap"
+	"github.com/oekit/concurrency/async"
+	mw "github.com/oekit/middleware"
+	"github.com/zy84338719/ikuai-tools-service/internal/agenthub"
 	routersvc "github.com/zy84338719/ikuai-tools-service/internal/app/router"
 	"github.com/zy84338719/ikuai-tools-service/internal/conf"
 	"github.com/zy84338719/ikuai-tools-service/internal/ikuai"
 	"github.com/zy84338719/ikuai-tools-service/internal/job"
+	"github.com/zy84338719/ikuai-tools-service/internal/pkg/crypto"
 	"github.com/zy84338719/ikuai-tools-service/internal/pkg/logger"
 	"github.com/zy84338719/ikuai-tools-service/internal/pkg/resp"
 	"github.com/zy84338719/ikuai-tools-service/internal/repo/db"
+	"github.com/zy84338719/ikuai-tools-service/internal/repo/db/model"
 	"github.com/zy84338719/ikuai-tools-service/internal/repo/redis"
 	apihandler "github.com/zy84338719/ikuai-tools-service/internal/transport/http/handler"
 	"github.com/zy84338719/ikuai-tools-service/internal/transport/http/middleware"
 )
 
-// Bootstrap initializes all components and returns the Hertz server instance.
-func Bootstrap() (*server.Hertz, error) {
-	if err := initConfig(); err != nil {
-		return nil, fmt.Errorf("init config failed: %w", err)
+// Run boots HTTP (Hertz) + AgentGateway (Kitex bidi-stream) + Prometheus + Jobs
+// inside the oekit/bootstrap lifecycle with readiness gates and graceful shutdown.
+func Run(configPath string) error {
+	if err := initConfig(configPath); err != nil {
+		return fmt.Errorf("init config failed: %w", err)
 	}
-
 	cfg := conf.GlobalConfig
 
 	if err := initLogger(cfg); err != nil {
-		return nil, fmt.Errorf("init logger failed: %w", err)
+		return fmt.Errorf("init logger failed: %w", err)
 	}
-
+	if err := crypto.Init(cfg.Crypto.MasterKey, cfg.Crypto.MasterKeyFile); err != nil {
+		return fmt.Errorf("init crypto failed: %w", err)
+	}
 	if err := initDatabase(cfg); err != nil {
-		return nil, fmt.Errorf("init database failed: %w", err)
+		return fmt.Errorf("init database failed: %w", err)
+	}
+	if cfg.Redis.Enabled {
+		if err := redis.Init(&cfg.Redis); err != nil {
+			logger.Warn("redis unreachable; continuing without cache", "err", err)
+		}
 	}
 
-	if err := initRedis(cfg); err != nil {
-		// Redis is optional for small deployments — warn but continue.
-		logger.Error(fmt.Sprintf("init redis failed (continuing without cache): %v", err))
+	if err := ikuai.Init(&cfg.IKuai); err != nil {
+		logger.Warn("default router init skipped", "err", err)
 	}
-
-	if err := initIKuaiManager(cfg); err != nil {
-		logger.Error(fmt.Sprintf("init ikuai client failed (continuing): %v", err))
-	}
-
-	// Hydrate the router registry from the DB (routers added via the API).
 	loadRoutersFromDB()
+
+	// Wire CloudWeGo Kitex AgentHub bidirectional streaming gateway.
+	hub := agenthub.New(
+		cfg.AgentGateway.DefaultReportInterval,
+		cfg.AgentGateway.ViewerReportInterval,
+		cfg.AgentGateway.RPCTimeoutSec,
+	)
+	apihandler.SetAgentHub(hub)
 
 	h := initServer(cfg)
 
-	if cfg.Metrics.Enabled {
-		registry := initMetrics(cfg)
-		startMetricsServer(cfg, registry)
-	}
-
-	if err := job.Start(&cfg.Jobs); err != nil {
-		logger.Error(fmt.Sprintf("start job scheduler failed: %v", err))
-	}
-
-	return h, nil
-}
-
-func initConfig() error {
-	configPath := os.Getenv("CONFIG_PATH")
-	if configPath == "" {
-		configPath = "configs/config.yaml"
-	}
-	if err := conf.Init(configPath); err != nil {
-		fmt.Printf("Failed to load config from %s: %v\n", configPath, err)
-		if err := conf.InitWithDefault(); err != nil {
+	var (
+		err      error
+		agentSvr kserver.Server
+	)
+	if cfg.AgentGateway.Enabled {
+		agentSvr, err = initAgentGatewayServer(cfg, hub)
+		if err != nil {
 			return err
 		}
+	}
+
+	var metricsSrv *http.Server
+	if cfg.Metrics.Enabled {
+		registry := initMetrics(cfg)
+		metricsSrv = startMetricsServer(cfg, registry)
+	}
+
+	if err := job.Start(cfg); err != nil {
+		logger.Warn("start job scheduler failed", "err", err)
+	}
+
+	b, err := bootstrap.New(
+		bootstrap.WithServiceName(cfg.App.Name),
+		bootstrap.WithShutdownTimeout(15*time.Second),
+		bootstrap.WithShutdownHook("ikuai-cleanup", func(ctx context.Context) error {
+			if metricsSrv != nil {
+				sctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+				defer cancel()
+				_ = metricsSrv.Shutdown(sctx)
+			}
+			Cleanup()
+			return nil
+		}),
+	)
+	if err != nil {
+		return err
+	}
+
+	return b.Run(func(app *bootstrap.App) error {
+		hz.RunServer(app, cfg.App.Name, h,
+			hz.WithOnReady(func(ctx context.Context) {
+				app.Ready()
+				logger.Info("ikuai-tools-service ready",
+					"http_addr", fmt.Sprintf("%s:%d", cfg.Server.Host, cfg.Server.Port),
+					"agent_gateway_enabled", cfg.AgentGateway.Enabled,
+					"agent_gateway_port", cfg.AgentGateway.Port,
+				)
+			}),
+		)
+		if agentSvr != nil {
+			ekitkitex.RunServer(app, cfg.AgentGateway.ServiceName, agentSvr,
+				ekitkitex.WithReadyAddr(fmt.Sprintf("%s:%d", cfg.AgentGateway.Host, cfg.AgentGateway.Port)),
+			)
+		}
+		<-app.Context().Done()
+		return nil
+	})
+}
+
+func initConfig(configPath string) error {
+	if configPath == "" {
+		configPath = os.Getenv("CONFIG_PATH")
+	}
+	if configPath != "" {
+		if _, err := os.Stat(configPath); err == nil {
+			return conf.Init(configPath)
+		}
+	}
+	// No config file found: start cleanly with SQLite + env overrides.
+	if err := conf.Init(""); err != nil {
+		return err
+	}
+	conf.GlobalConfig.Database.Driver = "sqlite"
+	if envDB := os.Getenv("IKUAI_DB_NAME"); envDB != "" {
+		conf.GlobalConfig.Database.DBName = envDB
 	}
 	return nil
 }
 
 func initLogger(cfg *conf.Config) error {
-	return logger.Init(&logger.Config{
-		Level:      cfg.Log.Level,
-		Filename:   cfg.Log.Filename,
-		MaxSize:    cfg.Log.MaxSize,
-		MaxBackups: cfg.Log.MaxBackups,
-		MaxAge:     cfg.Log.MaxAge,
-		Compress:   cfg.Log.Compress,
-	})
+	return logger.Init(cfg)
 }
 
 func initDatabase(cfg *conf.Config) error {
 	return db.Init(&cfg.Database)
 }
 
-func initIKuaiManager(cfg *conf.Config) error {
-	return ikuai.Init(&cfg.IKuai)
-}
-
-// initRedis connects to Redis. It returns an error on failure but the caller
-// treats it as non-fatal so the service still runs without a cache backend.
-func initRedis(cfg *conf.Config) error {
-	return redis.Init(&cfg.Redis)
-}
-
-// loadRoutersFromDB seeds the connection registry with every enabled router
-// stored in the database, so routers configured through the API survive a
-// restart. The legacy single-router config block (ikuai.Init) already
-// registered a "default" entry when a token was present.
 func loadRoutersFromDB() {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	svc := routersvc.NewService()
 	rs, err := svc.AllForManager(ctx)
 	if err != nil {
-		logger.Error(fmt.Sprintf("load routers from DB failed: %v", err))
+		logger.Warn("load routers from DB failed", "err", err)
 		return
 	}
 	specs := make([]ikuai.RouterSpec, 0, len(rs))
 	for _, r := range rs {
-		// Skip "default" — already registered from the config block to avoid
-		// shadowing it with a stale DB copy on first run.
-		if r.Name == "default" {
+		if r.Name == "default" && conf.GlobalConfig.IKuai.Token != "" {
 			continue
 		}
 		specs = append(specs, ikuai.RouterSpec{
-			Name: r.Name, BaseURL: r.BaseURL, Token: r.Token,
-			Insecure: r.Insecure, Timeout: r.Timeout,
+			Name:     r.Name,
+			Mode:     r.Mode,
+			AgentID:  r.AgentID,
+			BaseURL:  r.BaseURL,
+			Token:    r.Token,
+			Insecure: r.Insecure,
+			Timeout:  r.Timeout,
 		})
 	}
 	ikuai.GetRegistry().LoadAll(specs)
 }
 
+func initAgentGatewayServer(cfg *conf.Config, hub *agenthub.Hub) (kserver.Server, error) {
+	addr := fmt.Sprintf("%s:%d", cfg.AgentGateway.Host, cfg.AgentGateway.Port)
+	opts := []kserver.Option{
+		kserver.WithServiceAddr(tcpNetAddr(addr)),
+	}
+	if !cfg.AgentGateway.Insecure && cfg.AgentGateway.TLSCert != "" && cfg.AgentGateway.TLSKey != "" {
+		cert, err := tls.LoadX509KeyPair(cfg.AgentGateway.TLSCert, cfg.AgentGateway.TLSKey)
+		if err != nil {
+			return nil, fmt.Errorf("load agent gateway tls keypair: %w", err)
+		}
+		tlsCfg := &tls.Config{
+			MinVersion:   tls.VersionTLS12,
+			NextProtos:   []string{"h2"},
+			Certificates: []tls.Certificate{cert},
+		}
+		ln, err := tls.Listen("tcp", addr, tlsCfg)
+		if err != nil {
+			return nil, fmt.Errorf("listen agent gateway tls on %s: %w", addr, err)
+		}
+		opts = append(opts, kserver.WithListener(ln))
+	}
+	return agentgatewayservice.NewServer(hub, opts...), nil
+}
+
 func initServer(cfg *conf.Config) *server.Hertz {
 	addr := fmt.Sprintf("%s:%d", cfg.Server.Host, cfg.Server.Port)
-	h := server.New(server.WithHostPorts(addr))
+	h := server.New(
+		server.WithHostPorts(addr),
+		server.WithMaxRequestBodySize(16*1024*1024),
+	)
 
-	// oekit/middleware panic-recovery (logx-integrated, stack-safe).
-	h.Use(mw.RecoveryMiddleware())
-	h.Use(middleware.Logger())              // injects X-Request-ID into context
+	// oekit/middleware standard stack with DisableResponseWrap (handlers own JSON envelope).
+	h.Use(mw.DefaultMiddleware(mw.StackConfig{
+		DisableResponseWrap: true,
+		SkipPaths:           []string{"/health", "/ready", "/live", "/metrics", "/assets"},
+	})...)
+	h.Use(middleware.Logger())
 	h.Use(middleware.CORS(cfg.Server.CORSOrigins))
-	h.Use(middleware.Auth(cfg.Auth.APIKey)) // no-op when API key is empty
-	h.Use(middleware.Audit())               // records mutating requests
+	h.Use(middleware.Auth(cfg.Auth.APIKey))
+	h.Use(middleware.Audit())
 
-	hertzrouter.GeneratedRegister(h)
-	registerIKuaiRoutes(h)
+	// Health probes.
+	h.GET("/health", func(_ context.Context, c *app.RequestContext) {
+		resp.Success(c, map[string]any{"status": "ok", "service": cfg.App.Name, "version": cfg.App.Version})
+	})
+	h.GET("/live", func(_ context.Context, c *app.RequestContext) {
+		resp.Success(c, map[string]any{"status": "live"})
+	})
+	h.GET("/ready", func(_ context.Context, c *app.RequestContext) {
+		resp.Success(c, map[string]any{"status": "ready"})
+	})
+	h.GET("/ping", func(_ context.Context, c *app.RequestContext) {
+		resp.Success(c, map[string]any{"pong": true})
+	})
+	h.GET("/version", func(_ context.Context, c *app.RequestContext) {
+		resp.Success(c, map[string]any{"name": cfg.App.Name, "version": cfg.App.Version})
+	})
+
 	registerAuthRoutes(h, cfg)
+	registerAllRoutes(h)
+	registerStaticFrontend(h, cfg)
 
 	return h
 }
 
-// registerAuthRoutes wires the login endpoint. With the API-key model login is
-// a simple key-verification that returns the key back for the client to use as
-// a Bearer token; it exists so the WebUI can have a login flow.
 func registerAuthRoutes(h *server.Hertz, cfg *conf.Config) {
-	if cfg.Auth.APIKey == "" {
-		return
-	}
-	h.POST("/api/v1/auth/login", func(ctx context.Context, c *app.RequestContext) {
+	h.GET("/api/v1/auth/status", func(_ context.Context, c *app.RequestContext) {
+		resp.Success(c, map[string]any{
+			"auth_enabled": cfg.Auth.APIKey != "",
+			"mode":         cfg.Server.Mode,
+			"version":      cfg.App.Version,
+		})
+	})
+	h.POST("/api/v1/auth/login", func(_ context.Context, c *app.RequestContext) {
 		var req struct {
 			APIKey string `json:"api_key"`
+		}
+		if cfg.Auth.APIKey == "" {
+			resp.Success(c, map[string]any{"token": "", "auth_enabled": false})
+			return
 		}
 		if err := c.BindAndValidate(&req); err != nil {
 			resp.BadRequest(c, err.Error())
 			return
 		}
 		if req.APIKey != cfg.Auth.APIKey {
-			resp.Unauthorized(c, "invalid api key")
+			resp.Unauthorized(c, "invalid API key")
 			return
 		}
-		resp.Success(c, map[string]string{"token": req.APIKey})
+		c.SetCookie("ikuai_token", req.APIKey, 86400*7, "/", "", 0, true, true)
+		resp.Success(c, map[string]any{"token": req.APIKey, "auth_enabled": true})
+	})
+	h.POST("/api/v1/auth/logout", func(_ context.Context, c *app.RequestContext) {
+		c.SetCookie("ikuai_token", "", -1, "/", "", 0, true, true)
+		resp.Success(c, map[string]any{"ok": true})
 	})
 }
 
-func registerIKuaiRoutes(h *server.Hertz) {
-	// ── Router instance management (NOT scoped by :router_id) ──
+func registerAllRoutes(h *server.Hertz) {
+	// ── Router instances ──
 	routers := h.Group("/api/v1/routers")
 	routers.GET("", apihandler.ListRouters)
+	routers.GET("/health", apihandler.RouterHealthBatch)
 	routers.GET("/:name", apihandler.GetRouter)
 	routers.POST("", apihandler.CreateRouter)
+	routers.POST("/:name/test", apihandler.TestRouter)
 	routers.PUT("/:name", apihandler.UpdateRouter)
 	routers.DELETE("/:name", apihandler.DeleteRouter)
 
-	// ── Per-router resources (scoped by :router_id) ──
+	// ── Cross-network ikuai-agent management ──
+	agents := h.Group("/api/v1/agents")
+	agents.GET("", apihandler.ListAgents)
+	agents.POST("/enrollment-tokens", apihandler.CreateEnrollmentToken)
+	agents.GET("/enrollment-tokens", apihandler.ListEnrollmentTokens)
+	agents.PATCH("/:id", apihandler.UpdateAgent)
+	agents.DELETE("/:id", apihandler.DeleteAgent)
+
+	// ── AI Assistant & LLM settings ──
+	llm := h.Group("/api/v1/settings/llm")
+	llm.GET("", apihandler.GetLLMConfig)
+	llm.PUT("", apihandler.UpdateLLMConfig)
+	llm.POST("/models", apihandler.FetchLLMModels)
+
+	chat := h.Group("/api/v1/agent")
+	chat.GET("/chats", apihandler.ListChatSessions)
+	chat.GET("/chats/:id", apihandler.GetChatMessages)
+	chat.POST("/chat", apihandler.ChatStream)
+
+	// ── Per-router scoped routes ──
 	v1 := h.Group("/api/v1/ikuai/:router_id")
+
+	// Real-time SSE telemetry stream (especially for cross-network agents)
+	v1.GET("/stream", apihandler.StreamRouterTelemetry)
+	v1.GET("/telemetry", apihandler.ListAgentTelemetry)
+
+	// Overview, 1h resources, read-only wall
+	v1.GET("/overview", apihandler.GetOverview)
+	v1.GET("/monitor/resources", apihandler.GetMonitorResources)
+	v1.GET("/wall", apihandler.GetWall)
+
+	// Universal transparent v4 gateway (works on BOTH Direct and Agent routers!)
+	v1.GET("/v4/*path", apihandler.ProxyV4Read)
+	v1.POST("/v4/*path", apihandler.ProxyV4Write)
+	v1.PUT("/v4/*path", apihandler.ProxyV4Write)
+	v1.PATCH("/v4/*path", apihandler.ProxyV4Write)
+	v1.DELETE("/v4/*path", apihandler.ProxyV4Write)
 
 	// System
 	sys := v1.Group("/system")
@@ -196,94 +343,138 @@ func registerIKuaiRoutes(h *server.Hertz) {
 	sys.GET("/interfaces", apihandler.GetInterfaces)
 	sys.GET("/devices", apihandler.GetLanDevices)
 
-	// Firewall — custom ISP
+	// Clients full set
+	cl := v1.Group("/clients")
+	cl.GET("/ipv4-online", apihandler.ListClientsIPv4Online)
+	cl.GET("/ipv4-offline", apihandler.ListClientsIPv4Offline)
+	cl.GET("/ipv6-online", apihandler.ListClientsIPv6Online)
+	cl.GET("/ipv6-offline", apihandler.ListClientsIPv6Offline)
+	cl.GET("/top", apihandler.ListClientsTop)
+	cl.GET("/auth-online", apihandler.ListAuthOnline)
+	cl.POST("/kick", apihandler.KickClient)
+	cl.POST("/convert-static", apihandler.ConvertClientStaticDHCP)
+
+	// Firewall / Security
 	fw := v1.Group("/firewall")
 	fw.GET("/custom-isp", apihandler.ListCustomISP)
 	fw.POST("/custom-isp", apihandler.AddCustomISP)
 	fw.DELETE("/custom-isp/:ids", apihandler.DeleteCustomISP)
-
-	// Firewall — stream domain
 	fw.GET("/stream-domain", apihandler.ListStreamDomain)
 	fw.POST("/stream-domain", apihandler.AddStreamDomain)
 	fw.DELETE("/stream-domain/:ids", apihandler.DeleteStreamDomain)
-
-	// Firewall — ACL
 	fw.GET("/acl", apihandler.ListACL)
 	fw.POST("/acl", apihandler.AddACL)
 	fw.PUT("/acl", apihandler.EditACL)
 	fw.DELETE("/acl/:id", apihandler.DeleteACL)
-
-	// Firewall — DNAT (port forwarding)
 	fw.GET("/dnat", apihandler.ListDNAT)
 	fw.POST("/dnat", apihandler.AddDNAT)
 	fw.PUT("/dnat", apihandler.EditDNAT)
 	fw.DELETE("/dnat/:id", apihandler.DeleteDNAT)
-
-	// Firewall — IP group
 	fw.GET("/ip-group", apihandler.ListIPGroup)
 	fw.POST("/ip-group", apihandler.AddIPGroup)
 	fw.PUT("/ip-group", apihandler.EditIPGroup)
 	fw.DELETE("/ip-group/:ids", apihandler.DeleteIPGroup)
-
-	// Firewall — IPv6 group
 	fw.GET("/ipv6-group", apihandler.ListIPv6Group)
-
-	// Firewall — stream IP/port
 	fw.GET("/stream-ipport", apihandler.ListStreamIPPort)
 	fw.POST("/stream-ipport", apihandler.AddStreamIPPort)
 	fw.PUT("/stream-ipport", apihandler.EditStreamIPPort)
 	fw.DELETE("/stream-ipport/:ids", apihandler.DeleteStreamIPPort)
-
-	// Firewall — connection limit
 	fw.GET("/conn-limit", apihandler.ListConnLimit)
 	fw.POST("/conn-limit", apihandler.AddConnLimit)
 	fw.PUT("/conn-limit", apihandler.EditConnLimit)
 	fw.DELETE("/conn-limit/:id", apihandler.DeleteConnLimit)
+	fw.GET("/mac-rules", apihandler.ListMacRules)
+	fw.POST("/mac-rules", apihandler.AddMacRules)
+	fw.PUT("/mac-rules", apihandler.EditMacRules)
+	fw.DELETE("/mac-rules/:id", apihandler.DeleteMacRules)
 
 	// Sync
-	sync := v1.Group("/sync")
-	sync.GET("/status", apihandler.GetSyncStatus)
-	sync.POST("/custom-isp", apihandler.TriggerCustomISPSync)
-	sync.POST("/stream-domain", apihandler.TriggerStreamDomainSync)
+	syncGrp := v1.Group("/sync")
+	syncGrp.GET("/status", apihandler.GetSyncStatus)
+	syncGrp.POST("/custom-isp", apihandler.TriggerCustomISPSync)
+	syncGrp.POST("/stream-domain", apihandler.TriggerStreamDomainSync)
 
-	// Network — WAN / LAN
+	// Network
 	net := v1.Group("/network")
 	net.GET("/wan", apihandler.ListWan)
 	net.GET("/lan", apihandler.ListLan)
-
-	// Network — DHCP
 	net.GET("/dhcp/leases", apihandler.ListDHCPLeases)
 	net.GET("/dhcp/static", apihandler.ListDHCPStatic)
 	net.POST("/dhcp/static", apihandler.AddDHCPStatic)
 	net.PUT("/dhcp/static", apihandler.EditDHCPStatic)
 	net.DELETE("/dhcp/static/:id", apihandler.DeleteDHCPStatic)
-
-	// Network — DNS static
 	net.GET("/dns/static", apihandler.ListDNSStatic)
 	net.POST("/dns/static", apihandler.AddDNSStatic)
 	net.PUT("/dns/static", apihandler.EditDNSStatic)
 	net.DELETE("/dns/static/:id", apihandler.DeleteDNSStatic)
-
-	// Network — static routes
 	net.GET("/route/static", apihandler.ListRouteStatic)
 	net.POST("/route/static", apihandler.AddRouteStatic)
 	net.PUT("/route/static", apihandler.EditRouteStatic)
 	net.DELETE("/route/static/:id", apihandler.DeleteRouteStatic)
+	dmz := net.Group("/dmz")
+	dmz.GET("", apihandler.ListDMZ)
+	dmz.POST("", apihandler.AddDMZ)
+	dmz.PUT("", apihandler.EditDMZ)
+	dmz.DELETE("/:id", apihandler.DeleteDMZ)
+	nat := net.Group("/nat")
+	nat.GET("", apihandler.ListNAT)
+	nat.POST("", apihandler.AddNAT)
+	nat.PUT("", apihandler.EditNAT)
+	nat.DELETE("/:id", apihandler.DeleteNAT)
+	qip := net.Group("/qos/ip")
+	qip.GET("", apihandler.ListQosIP)
+	qip.POST("", apihandler.AddQosIP)
+	qip.PUT("", apihandler.EditQosIP)
+	qip.DELETE("/:id", apihandler.DeleteQosIP)
+	qmac := net.Group("/qos/mac")
+	qmac.GET("", apihandler.ListQosMac)
+	qmac.POST("", apihandler.AddQosMac)
+	qmac.PUT("", apihandler.EditQosMac)
+	qmac.DELETE("/:id", apihandler.DeleteQosMac)
+	vlan := net.Group("/vlan")
+	vlan.GET("", apihandler.ListVLAN)
+	vlan.POST("", apihandler.AddVLAN)
+	vlan.PUT("", apihandler.EditVLAN)
 
-	// VPN — PPTP clients
+	// Objects
+	obj := v1.Group("/objects")
+	for _, pair := range []struct {
+		path string
+		l, a, e, d app.HandlerFunc
+	}{
+		{"mac", apihandler.ListMacObjects, apihandler.AddMacObjects, apihandler.EditMacObjects, apihandler.DeleteMacObjects},
+		{"domain", apihandler.ListDomainObjects, apihandler.AddDomainObjects, apihandler.EditDomainObjects, apihandler.DeleteDomainObjects},
+		{"port", apihandler.ListPortObjects, apihandler.AddPortObjects, apihandler.EditPortObjects, apihandler.DeletePortObjects},
+		{"protocol", apihandler.ListProtocolObjects, apihandler.AddProtocolObjects, apihandler.EditProtocolObjects, apihandler.DeleteProtocolObjects},
+		{"time", apihandler.ListTimeObjects, apihandler.AddTimeObjects, apihandler.EditTimeObjects, apihandler.DeleteTimeObjects},
+	} {
+		g := obj.Group("/" + pair.path)
+		g.GET("", pair.l)
+		g.POST("", pair.a)
+		g.PUT("", pair.e)
+		g.DELETE("/:id", pair.d)
+	}
+
+	// Monitoring
+	mon := v1.Group("/monitoring")
+	mon.GET("/interfaces-traffic", apihandler.GetInterfacesTraffic)
+	mon.GET("/downstream", apihandler.GetDownstream)
+	mon.GET("/switch", apihandler.GetSwitch)
+	mon.GET("/app-traffic-summary", apihandler.GetAppTrafficSummary)
+	mon.GET("/clients-traffic-summary", apihandler.GetClientsTrafficSummary)
+
+	// VPN
 	vpn := v1.Group("/vpn")
 	vpn.GET("/pptp", apihandler.ListPPTPClients)
 	vpn.POST("/pptp", apihandler.AddPPTPClient)
 	vpn.PUT("/pptp", apihandler.EditPPTPClient)
 	vpn.DELETE("/pptp/:id", apihandler.DeletePPTPClient)
-
-	// VPN — L2TP clients
 	vpn.GET("/l2tp", apihandler.ListL2TPClients)
 	vpn.POST("/l2tp", apihandler.AddL2TPClient)
 	vpn.PUT("/l2tp", apihandler.EditL2TPClient)
 	vpn.DELETE("/l2tp/:id", apihandler.DeleteL2TPClient)
 
-	// Logs (read-only)
+	// Logs
 	logs := v1.Group("/log")
 	logs.GET("/notice", apihandler.ListLogNotice)
 	logs.GET("/system", apihandler.ListLogSystem)
@@ -295,24 +486,32 @@ func registerIKuaiRoutes(h *server.Hertz) {
 	logs.GET("/web-activity", apihandler.ListLogWebActivity)
 	logs.GET("/wireless", apihandler.ListLogWireless)
 
-	// System ops — backup
+	// Ops & NAS
+	v1.GET("/ops/audit", apihandler.ListAuditLogs)
+	v1.GET("/ops/commands", apihandler.GetCommandWhitelist)
+	nas := v1.Group("/nas")
+	nas.GET("/status", apihandler.GetNASStatus)
+	nas.PUT("/settings", apihandler.UpdateNASSettings)
+	nas.POST("/snapshot", apihandler.CreateNASSnapshot)
+	nas.POST("/diagnostic", apihandler.CreateNASDiagnostic)
+	nas.POST("/export/clients", apihandler.ExportClientsCSV)
+	nas.GET("/files/:kind/:name", apihandler.DownloadNASFile)
+
+	// System ops
 	bk := v1.Group("/system/backup")
 	bk.GET("", apihandler.ListBackup)
 	bk.POST("", apihandler.CreateBackup)
 	bk.DELETE("/:id", apihandler.DeleteBackup)
 	v1.POST("/system/backup/restore", apihandler.RestoreBackup)
-	// System ops — upgrade
 	v1.GET("/system/upgrade", apihandler.ListUpgrade)
 	v1.POST("/system/upgrade/check", apihandler.CheckUpgrade)
 	v1.POST("/system/upgrade/start", apihandler.StartUpgrade)
 	v1.GET("/system/upgrade/status", apihandler.GetUpgradeStatus)
-	// System ops — reboot schedules
 	rb := v1.Group("/system/reboot")
 	rb.GET("", apihandler.ListRebootSchedules)
 	rb.POST("", apihandler.AddRebootSchedule)
 	rb.PUT("", apihandler.EditRebootSchedule)
 	rb.DELETE("/:id", apihandler.DeleteRebootSchedule)
-	// System ops — remote access / disks / admin accounts
 	v1.GET("/system/remote-access", apihandler.GetRemoteAccess)
 	v1.PUT("/system/remote-access", apihandler.UpdateRemoteAccess)
 	v1.GET("/system/disks", apihandler.GetDisks)
@@ -321,142 +520,112 @@ func registerIKuaiRoutes(h *server.Hertz) {
 	wa.POST("", apihandler.AddWebAdminAccount)
 	wa.DELETE("/:id", apihandler.DeleteWebAdminAccount)
 
-	// Network — DMZ
-	dmz := net.Group("/dmz")
-	dmz.GET("", apihandler.ListDMZ)
-	dmz.POST("", apihandler.AddDMZ)
-	dmz.PUT("", apihandler.EditDMZ)
-	dmz.DELETE("/:id", apihandler.DeleteDMZ)
-	// Network — NAT
-	nat := net.Group("/nat")
-	nat.GET("", apihandler.ListNAT)
-	nat.POST("", apihandler.AddNAT)
-	nat.PUT("", apihandler.EditNAT)
-	nat.DELETE("/:id", apihandler.DeleteNAT)
-	// Network — QoS by IP
-	qip := net.Group("/qos/ip")
-	qip.GET("", apihandler.ListQosIP)
-	qip.POST("", apihandler.AddQosIP)
-	qip.PUT("", apihandler.EditQosIP)
-	qip.DELETE("/:id", apihandler.DeleteQosIP)
-	// Network — QoS by MAC
-	qmac := net.Group("/qos/mac")
-	qmac.GET("", apihandler.ListQosMac)
-	qmac.POST("", apihandler.AddQosMac)
-	qmac.PUT("", apihandler.EditQosMac)
-	qmac.DELETE("/:id", apihandler.DeleteQosMac)
-	// Network — VLAN
-	vlan := net.Group("/vlan")
-	vlan.GET("", apihandler.ListVLAN)
-	vlan.POST("", apihandler.AddVLAN)
-	vlan.PUT("", apihandler.EditVLAN)
-
-	// Objects — MAC / Domain / Port / Protocol / Time
-	obj := v1.Group("/objects")
-	// MAC objects
-	mobj := obj.Group("/mac")
-	mobj.GET("", apihandler.ListMacObjects); mobj.POST("", apihandler.AddMacObjects); mobj.PUT("", apihandler.EditMacObjects); mobj.DELETE("/:id", apihandler.DeleteMacObjects)
-	// Domain objects
-	dobj := obj.Group("/domain")
-	dobj.GET("", apihandler.ListDomainObjects); dobj.POST("", apihandler.AddDomainObjects); dobj.PUT("", apihandler.EditDomainObjects); dobj.DELETE("/:id", apihandler.DeleteDomainObjects)
-	// Port objects
-	pobj := obj.Group("/port")
-	pobj.GET("", apihandler.ListPortObjects); pobj.POST("", apihandler.AddPortObjects); pobj.PUT("", apihandler.EditPortObjects); pobj.DELETE("/:id", apihandler.DeletePortObjects)
-	// Protocol objects
-	pcobj := obj.Group("/protocol")
-	pcobj.GET("", apihandler.ListProtocolObjects); pcobj.POST("", apihandler.AddProtocolObjects); pcobj.PUT("", apihandler.EditProtocolObjects); pcobj.DELETE("/:id", apihandler.DeleteProtocolObjects)
-	// Time objects
-	tobj := obj.Group("/time")
-	tobj.GET("", apihandler.ListTimeObjects); tobj.POST("", apihandler.AddTimeObjects); tobj.PUT("", apihandler.EditTimeObjects); tobj.DELETE("/:id", apihandler.DeleteTimeObjects)
-
-	// Monitoring — traffic / topology (read-only)
-	mon := v1.Group("/monitoring")
-	mon.GET("/interfaces-traffic", apihandler.GetInterfacesTraffic)
-	mon.GET("/downstream", apihandler.GetDownstream)
-	mon.GET("/switch", apihandler.GetSwitch)
-	mon.GET("/app-traffic-summary", apihandler.GetAppTrafficSummary)
-	mon.GET("/clients-traffic-summary", apihandler.GetClientsTrafficSummary)
-
-	// Security — MAC filter rules
-	mac := fw.Group("/mac-rules")
-	mac.GET("", apihandler.ListMacRules)
-	mac.POST("", apihandler.AddMacRules)
-	mac.PUT("", apihandler.EditMacRules)
-	mac.DELETE("/:id", apihandler.DeleteMacRules)
-
-	// Routing — load balance (multi-WAN)
+	// Multi-WAN & Routing
 	lb := v1.Group("/routing/load-balance")
 	lb.GET("", apihandler.ListLoadBalance)
 	lb.POST("", apihandler.AddLoadBalance)
 	lb.PUT("", apihandler.EditLoadBalance)
 	lb.DELETE("/:id", apihandler.DeleteLoadBalance)
-	// Routing — app-protocol rules
 	ap := v1.Group("/routing/app-protocols")
 	ap.GET("", apihandler.ListAppProtocols)
 	ap.POST("", apihandler.AddAppProtocols)
 	ap.PUT("", apihandler.EditAppProtocols)
 	ap.DELETE("/:id", apihandler.DeleteAppProtocols)
+}
 
-	// WebUI
-	h.GET("/ui", apihandler.WebUI)
+func registerStaticFrontend(h *server.Hertz, cfg *conf.Config) {
+	candidates := []string{}
+	if cfg.Web.StaticDir != "" {
+		candidates = append(candidates, cfg.Web.StaticDir)
+	}
+	candidates = append(candidates, "../ikuai-frontend/dist", "web/dist", "dist")
+	var distDir string
+	for _, c := range candidates {
+		if idxPath := filepath.Join(c, "index.html"); fileExists(idxPath) {
+			distDir = c
+			break
+		}
+	}
+	if distDir == "" {
+		return
+	}
+	absDist, _ := filepath.Abs(distDir)
+	logger.Info("serving frontend static UI", "dir", absDist)
+
+	h.GET("/assets/*filepath", func(_ context.Context, c *app.RequestContext) {
+		rel := strings.TrimPrefix(string(c.Param("filepath")), "/")
+		full := filepath.Join(absDist, "assets", filepath.Clean("/"+rel))
+		if !fileExists(full) {
+			c.String(404, "not found")
+			return
+		}
+		c.File(full)
+	})
+	h.GET("/*filepath", func(_ context.Context, c *app.RequestContext) {
+		p := string(c.URI().Path())
+		if strings.HasPrefix(p, "/api/") {
+			c.JSON(404, map[string]any{"code": 1004, "message": "not found"})
+			return
+		}
+		// Serve exact static file if present; otherwise SPA fallback to index.html.
+		rel := strings.TrimPrefix(p, "/")
+		if rel != "" {
+			candidate := filepath.Join(absDist, filepath.Clean("/"+rel))
+			if fileExists(candidate) {
+				c.File(candidate)
+				return
+			}
+		}
+		c.File(filepath.Join(absDist, "index.html"))
+	})
+}
+
+func fileExists(p string) bool {
+	st, err := os.Stat(p)
+	return err == nil && !st.IsDir()
 }
 
 func initMetrics(cfg *conf.Config) *prometheus.Registry {
 	registry := prometheus.NewRegistry()
-	m := ikuai.Get()
-	if m != nil && m.Client() != nil {
-		routerLabel := routerLabelFromCfg(cfg)
-		collector := exportermetrics.NewCollector(cfg.Metrics.Namespace, routerLabel, m.Client())
-		if err := registry.Register(collector); err != nil {
-			logger.Error(fmt.Sprintf("failed to register metrics collector: %v", err))
-		}
+	if m := ikuai.Get(); m != nil && m.Client() != nil {
+		collector := exportermetrics.NewCollector(cfg.Metrics.Namespace, m.Name(), m.Client())
+		_ = registry.Register(collector)
 	}
 	return registry
 }
 
-// routerLabelFromCfg derives a default "router" label value from the ikuai
-// base_url. Returns "default" when the URL cannot be parsed.
-func routerLabelFromCfg(cfg *conf.Config) string {
-	if u, err := neturl.Parse(cfg.IKuai.BaseURL); err == nil && u.Hostname() != "" {
-		return u.Hostname()
+func startMetricsServer(cfg *conf.Config, registry *prometheus.Registry) *http.Server {
+	path := cfg.Metrics.Path
+	if path == "" {
+		path = "/metrics"
 	}
-	return "default"
-}
-
-func startMetricsServer(cfg *conf.Config, registry *prometheus.Registry) {
-	metricsPath := cfg.Metrics.Path
-	if metricsPath == "" {
-		metricsPath = "/metrics"
-	}
-	port := cfg.Metrics.Port
-	if port == 0 {
-		port = 9100
-	}
-
 	mux := http.NewServeMux()
-	mux.Handle(metricsPath, promhttp.HandlerFor(registry, promhttp.HandlerOpts{}))
-	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
-		fmt.Fprintf(w, `<html><head><title>iKuai Exporter</title></head>`+
-			`<body><h1>iKuai Prometheus Exporter</h1>`+
-			`<p><a href='%s'>Metrics</a></p></body></html>`, metricsPath)
-	})
-
-	addr := fmt.Sprintf("%s:%d", cfg.Server.Host, port)
+	mux.Handle(path, promhttp.HandlerFor(registry, promhttp.HandlerOpts{}))
+	addr := fmt.Sprintf("%s:%d", cfg.Server.Host, cfg.Metrics.Port)
+	srv := &http.Server{Addr: addr, Handler: mux}
 	async.GoSafe(func() {
-		logger.Info(fmt.Sprintf("metrics server listening on %s%s", addr, metricsPath))
-		if err := http.ListenAndServe(addr, mux); err != nil {
-			logger.Error(fmt.Sprintf("metrics server error: %v", err))
+		logger.Info("prometheus exporter listening", "addr", addr, "path", path)
+		if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+			logger.Error("metrics server error", "err", err)
 		}
 	})
+	return srv
+}
+
+func tcpNetAddr(addr string) net.Addr {
+	a, err := net.ResolveTCPAddr("tcp", addr)
+	if err != nil {
+		return &net.TCPAddr{IP: net.IPv4(0, 0, 0, 0), Port: 9898}
+	}
+	return a
 }
 
 // Cleanup releases all resources gracefully.
 func Cleanup() {
 	job.Stop()
-	if m := ikuai.Get(); m != nil {
-		m.Close()
-	}
+	ikuai.GetRegistry().Close()
 	_ = redis.Close()
-	logger.Sync()
 	_ = db.Close()
+	logger.Sync()
+	_ = model.RouterModeAgent
 }

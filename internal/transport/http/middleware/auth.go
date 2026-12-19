@@ -9,20 +9,21 @@ import (
 	"github.com/zy84338719/ikuai-tools-service/internal/pkg/resp"
 )
 
-// CtxKeyActor is the request-context key under which the Auth middleware
-// stores the authenticated actor for the Audit middleware to read.
 const CtxKeyActor = "actor"
 
-// publicPrefixes are request paths that never require authentication (health,
-// docs, the web UI, metrics, and the auth/login endpoint itself).
 var publicPrefixes = []string{
 	"/health", "/live", "/ready", "/ping", "/version",
-	"/ui", "/metrics", "/api/v1/auth/login",
+	"/ui", "/metrics", "/assets", "/favicon.ico",
+	"/api/v1/auth/login", "/api/v1/auth/status",
 }
 
-// isPublic reports whether path is on the auth-free allowlist.
 func isPublic(path string) bool {
 	if path == "/" {
+		return true
+	}
+	// Only /api/* paths require authentication; static SPA shell routes load publicly
+	// and handle login gate on the client / API 401.
+	if !strings.HasPrefix(path, "/api/") {
 		return true
 	}
 	for _, p := range publicPrefixes {
@@ -33,26 +34,31 @@ func isPublic(path string) bool {
 	return false
 }
 
-// extractAPIKey pulls the key from either "Authorization: Bearer <key>" or
-// "X-API-Key: <key>".
 func extractAPIKey(c *app.RequestContext) string {
 	if v := string(c.GetHeader("X-API-Key")); v != "" {
-		return v
+		return strings.TrimSpace(v)
 	}
 	auth := string(c.GetHeader("Authorization"))
 	if strings.HasPrefix(auth, "Bearer ") {
-		return strings.TrimPrefix(auth, "Bearer ")
+		return strings.TrimSpace(strings.TrimPrefix(auth, "Bearer "))
+	}
+	if cookie := string(c.Cookie("ikuai_token")); cookie != "" {
+		return strings.TrimSpace(cookie)
+	}
+	if q := string(c.Query("token")); q != "" {
+		return strings.TrimSpace(q)
 	}
 	return ""
 }
 
-// Auth returns middleware that enforces an API key when one is configured.
-// When apiKey is empty the middleware is a no-op (auth disabled). On success
-// it stores the actor ("api-key") in the request context for audit logging.
+// Auth enforces API key authentication on /api/* requests when apiKey is non-empty.
 func Auth(apiKey string) app.HandlerFunc {
 	enabled := apiKey != ""
 	return func(ctx context.Context, c *app.RequestContext) {
 		if !enabled || isPublic(string(c.URI().Path())) {
+			if !enabled {
+				c.Set(CtxKeyActor, "anonymous")
+			}
 			c.Next(ctx)
 			return
 		}
@@ -62,7 +68,7 @@ func Auth(apiKey string) app.HandlerFunc {
 			c.Abort()
 			return
 		}
-		c.Set(CtxKeyActor, "api-key")
+		c.Set(CtxKeyActor, "admin")
 		c.Next(ctx)
 	}
 }
