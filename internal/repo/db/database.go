@@ -77,6 +77,10 @@ func Init(cfg *conf.DatabaseConfig) error {
 		&model.WOLDevice{},
 		&model.WOLSetting{},
 		&model.WOLLog{},
+		&model.PortMappingLedger{},
+		&model.PortQuota{},
+		&model.PortalAnnouncement{},
+		&model.PortalSetting{},
 	); err != nil {
 		return fmt.Errorf("auto-migrate: %w", err)
 	}

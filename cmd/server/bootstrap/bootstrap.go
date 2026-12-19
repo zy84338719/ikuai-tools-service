@@ -321,6 +321,17 @@ func registerAllRoutes(h *server.Hertz) {
 	chat.GET("/chats/:id", apihandler.GetChatMessages)
 	chat.POST("/chat", apihandler.ChatStream)
 
+	// ── Portal branding & announcements ──
+	portal := h.Group("/api/v1/portal")
+	portal.GET("/site", apihandler.GetPortalSite)
+	portal.PUT("/site", apihandler.UpdatePortalSite)
+	portal.GET("/announcements", apihandler.ListAnnouncements)
+	portal.POST("/announcements", apihandler.CreateAnnouncement)
+	portal.PUT("/announcements/:id", apihandler.UpdateAnnouncement)
+	portal.DELETE("/announcements/:id", apihandler.DeleteAnnouncement)
+	portal.GET("/quotas", apihandler.ListPortQuotas)
+	portal.PUT("/quotas", apihandler.UpsertPortQuota)
+
 	// ── Remote Wake-on-LAN (WeCom Smart Bot + XiaoAi Bemfa + Router/UDP) ──
 	wol := h.Group("/api/v1/wol")
 	wol.GET("/devices", apihandler.ListWOLDevices)
@@ -403,6 +414,15 @@ func registerAllRoutes(h *server.Hertz) {
 	fw.POST("/dnat", apihandler.AddDNAT)
 	fw.PUT("/dnat", apihandler.EditDNAT)
 	fw.DELETE("/dnat/:id", apihandler.DeleteDNAT)
+
+	// Managed DNAT + port conflict detection + quota ledger reconciliation
+	pm := v1.Group("/port-mappings")
+	pm.GET("", apihandler.GetPortMappingsManaged)
+	pm.POST("", apihandler.CreatePortMappingManaged)
+	pm.PUT("/:id", apihandler.UpdatePortMappingManaged)
+	pm.PATCH("/:id", apihandler.TogglePortMappingManaged)
+	pm.DELETE("/:id", apihandler.DeletePortMappingManaged)
+	pm.POST("/reconcile", apihandler.ReconcilePortMappingLedger)
 	fw.GET("/ip-group", apihandler.ListIPGroup)
 	fw.POST("/ip-group", apihandler.AddIPGroup)
 	fw.PUT("/ip-group", apihandler.EditIPGroup)
