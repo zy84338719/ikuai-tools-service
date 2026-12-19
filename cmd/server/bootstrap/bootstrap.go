@@ -73,6 +73,7 @@ func Run(configPath string) error {
 		cfg.AgentGateway.RPCTimeoutSec,
 	)
 	apihandler.SetAgentHub(hub)
+	apihandler.InitWOLManager()
 
 	h := initServer(cfg)
 
@@ -102,6 +103,7 @@ func Run(configPath string) error {
 		bootstrap.WithServiceName(cfg.App.Name),
 		bootstrap.WithShutdownTimeout(15*time.Second),
 		bootstrap.WithShutdownHook("ikuai-cleanup", func(ctx context.Context) error {
+			apihandler.StopWOLManager()
 			if metricsSrv != nil {
 				sctx, cancel := context.WithTimeout(ctx, 3*time.Second)
 				defer cancel()
@@ -318,6 +320,19 @@ func registerAllRoutes(h *server.Hertz) {
 	chat.GET("/chats", apihandler.ListChatSessions)
 	chat.GET("/chats/:id", apihandler.GetChatMessages)
 	chat.POST("/chat", apihandler.ChatStream)
+
+	// ── Remote Wake-on-LAN (WeCom Smart Bot + XiaoAi Bemfa + Router/UDP) ──
+	wol := h.Group("/api/v1/wol")
+	wol.GET("/devices", apihandler.ListWOLDevices)
+	wol.POST("/devices", apihandler.CreateWOLDevice)
+	wol.PUT("/devices/:id", apihandler.UpdateWOLDevice)
+	wol.DELETE("/devices/:id", apihandler.DeleteWOLDevice)
+	wol.POST("/wake", apihandler.WakeWOL)
+	wol.GET("/settings", apihandler.GetWOLSettings)
+	wol.PUT("/settings", apihandler.UpdateWOLSettings)
+	wol.POST("/bemfa/test", apihandler.TestBemfaWake)
+	wol.GET("/status", apihandler.GetWOLStatus)
+	wol.GET("/logs", apihandler.ListWOLLogs)
 
 	// ── Per-router scoped routes ──
 	v1 := h.Group("/api/v1/ikuai/:router_id")

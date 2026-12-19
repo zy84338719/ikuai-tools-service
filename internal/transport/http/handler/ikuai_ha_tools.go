@@ -240,9 +240,30 @@ func WakeOnLAN(ctx context.Context, c *app.RequestContext) {
 		resp.BadRequest(c, "invalid MAC address")
 		return
 	}
-	rawCall(ctx, c, "POST", "/wakeup:wake_mac", nil, map[string]any{
-		"mac": strings.ToUpper(mac),
+	// Resolve bound device name if MAC is in WOL roster for clear audit logs.
+	devName := mac
+	routerName := routerIDFromCtx(c)
+	if db.GetDB() != nil {
+		var dev model.WOLDevice
+		if err := db.GetDB().WithContext(ctx).Where("mac = ?", mac).First(&dev).Error; err == nil {
+			devName = dev.Name
+			if routerName == "" {
+				routerName = dev.RouterName
+			}
+		}
+	}
+	msg, err := ExecuteWOL(ctx, WOLRequest{
+		DeviceName: devName,
+		MAC:        mac,
+		RouterName: routerName,
+		Channel:    "ha",
+		Actor:      "HomeAssistant",
 	})
+	if err != nil {
+		resp.InternalError(c, err.Error())
+		return
+	}
+	resp.Success(c, map[string]any{"message": msg})
 }
 
 func ReconnectWAN(ctx context.Context, c *app.RequestContext) {
