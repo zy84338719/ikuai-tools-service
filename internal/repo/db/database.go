@@ -73,6 +73,7 @@ func Init(cfg *conf.DatabaseConfig) error {
 		&model.LLMConfig{},
 		&model.ChatSession{},
 		&model.ChatMessage{},
+		&model.TimedClientBlock{},
 	); err != nil {
 		return fmt.Errorf("auto-migrate: %w", err)
 	}

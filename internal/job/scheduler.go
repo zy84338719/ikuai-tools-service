@@ -26,7 +26,10 @@ type Scheduler struct {
 	cancel context.CancelFunc
 }
 
-var globalScheduler *Scheduler
+var (
+	globalScheduler   *Scheduler
+	TimedBlockExpirer func(ctx context.Context) error
+)
 
 // Start registers periodic jobs using oekit/timertask/local and launches them
 // on a managed background lifecycle (no bare goroutines).
@@ -73,6 +76,16 @@ func Start(cfg *conf.Config) error {
 			logger.Info("registered stream-domain job", "tag", tag, "cron", spec)
 		}
 	}
+
+	// Per-minute auto-unblock check for timed client MAC blocks.
+	_ = s.ScheduleFor("timed-client-block-expire", "* * * * *", func(ctx context.Context, _ time.Time) error {
+		if TimedBlockExpirer != nil {
+			if err := TimedBlockExpirer(ctx); err != nil {
+				logx.Warn("timed client block expiry check failed", "err", err)
+			}
+		}
+		return nil
+	})
 
 	// Daily telemetry retention cleanup (03:17 local time).
 	retentionDays := cfg.AgentGateway.TelemetryRetentionDays

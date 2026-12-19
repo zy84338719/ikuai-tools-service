@@ -128,6 +128,8 @@ func assembleOverviewFromSample(m *ikuai.Manager, s *model.TelemetrySample) ([]b
 		"top_clients":     parseJSONAny(s.TopClientsJSON),
 		"protocols":       parseJSONAny(s.ProtocolsJSON),
 		"notices":         parseJSONAny(s.NoticesJSON),
+		"homepage":        parseJSONAny(s.HomepageJSON),
+		"health_score":    parseJSONAny(s.HealthScoreJSON),
 	}
 	return json.Marshal(payload)
 }

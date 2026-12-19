@@ -77,9 +77,11 @@ type TelemetrySample struct {
 	InterfacesJSON    string    `gorm:"type:text" json:"interfaces_json"`
 	ClientsSummaryJSON string   `gorm:"type:text" json:"clients_summary_json"`
 	TopClientsJSON    string    `gorm:"type:text" json:"top_clients_json"`
-	ProtocolsJSON     string    `gorm:"type:text" json:"protocols_json"`
-	NoticesJSON       string    `gorm:"type:text" json:"notices_json"`
-	CreatedAt         time.Time `json:"created_at"`
+	ProtocolsJSON      string    `gorm:"type:text" json:"protocols_json"`
+	NoticesJSON        string    `gorm:"type:text" json:"notices_json"`
+	HomepageJSON       string    `gorm:"type:text" json:"homepage_json"`
+	HealthScoreJSON    string    `gorm:"type:text" json:"health_score_json"`
+	CreatedAt          time.Time `json:"created_at"`
 }
 
 func (TelemetrySample) TableName() string { return "telemetry_samples" }

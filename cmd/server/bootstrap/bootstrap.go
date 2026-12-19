@@ -93,6 +93,7 @@ func Run(configPath string) error {
 		metricsSrv = startMetricsServer(cfg, registry)
 	}
 
+	job.TimedBlockExpirer = apihandler.ExpireTimedClientBlocks
 	if err := job.Start(cfg); err != nil {
 		logger.Warn("start job scheduler failed", "err", err)
 	}
@@ -324,6 +325,23 @@ func registerAllRoutes(h *server.Hertz) {
 	// Real-time SSE telemetry stream (especially for cross-network agents)
 	v1.GET("/stream", apihandler.StreamRouterTelemetry)
 	v1.GET("/telemetry", apihandler.ListAgentTelemetry)
+
+	// Health score, homepage aggregation, toolbox, hardware, events, timed blocks
+	tools := v1.Group("/tools")
+	tools.GET("/health-score", apihandler.GetHealthScore)
+	tools.POST("/health-score/run", apihandler.RunHealthCheck)
+	tools.GET("/homepage", apihandler.GetHomepage)
+	tools.GET("/hardware", apihandler.GetHardwareInfo)
+	tools.GET("/events", apihandler.GetToolsEvents)
+	tools.GET("/speedtest", apihandler.GetSpeedtest)
+	tools.POST("/speedtest", apihandler.StartSpeedtest)
+	tools.POST("/wol", apihandler.WakeOnLAN)
+	tools.POST("/wan/reconnect", apihandler.ReconnectWAN)
+	tools.GET("/switches", apihandler.GetToolSwitches)
+	tools.PUT("/switches", apihandler.UpdateToolSwitch)
+	v1.POST("/clients/block", apihandler.BlockClientTimed)
+	v1.POST("/clients/unblock", apihandler.UnblockClientTimed)
+	v1.GET("/clients/blocks", apihandler.ListTimedBlocks)
 
 	// Overview, 1h resources, read-only wall
 	v1.GET("/overview", apihandler.GetOverview)

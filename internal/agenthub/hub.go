@@ -383,6 +383,8 @@ func (h *Hub) handleTelemetry(ctx context.Context, sess *liveSession, batch *age
 			TopClientsJSON:     s.TopClientsJson,
 			ProtocolsJSON:      s.ProtocolsJson,
 			NoticesJSON:        s.NoticesJson,
+			HomepageJSON:       s.HomepageJson,
+			HealthScoreJSON:    s.HealthScoreJson,
 		}
 		rows = append(rows, row)
 	}
