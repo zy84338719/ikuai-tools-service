@@ -404,7 +404,10 @@ func (m *Manager) RawCall(
 		return nil, ErrNotConnected
 	}
 
-	var out json.RawMessage
+	var (
+		out           json.RawMessage
+		nonBreakerErr error
+	)
 	err := m.breaker.Do(ctx, func() error {
 		callCtx := ctx
 		if dryRun {
@@ -434,10 +437,21 @@ func (m *Manager) RawCall(
 		default:
 			return fmt.Errorf("unsupported method %s", method)
 		}
+		if callErr != nil {
+			var apiErr *ikuaiapi.APIError
+			if stderrors.As(callErr, &apiErr) && apiErr.IsNotFound() {
+				// Never trip the router-wide circuit breaker for an unsupported endpoint (404).
+				nonBreakerErr = callErr
+				return nil
+			}
+		}
 		return callErr
 	})
 	if err != nil {
 		return nil, err
+	}
+	if nonBreakerErr != nil {
+		return nil, nonBreakerErr
 	}
 	return out, nil
 }

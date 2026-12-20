@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	stderrors "errors"
+	"fmt"
 	"strings"
 
 	"github.com/cloudwego/hertz/pkg/app"
@@ -65,6 +66,30 @@ func rawCall(ctx context.Context, c *app.RequestContext, method, path string, pa
 	writeRawJSON(c, raw)
 }
 
+func isHTMLErrorBody(msg string) bool {
+	lower := strings.ToLower(msg)
+	return strings.Contains(lower, "<html") || strings.Contains(lower, "<!doctype") || strings.Contains(lower, "<head>")
+}
+
+func sanitizeUpstreamError(status int, msg string) string {
+	if !isHTMLErrorBody(msg) {
+		return msg
+	}
+	switch status {
+	case 404:
+		return "路由器不支持该接口 (HTTP 404)"
+	case 502, 503:
+		return fmt.Sprintf("路由器服务暂不可用 (HTTP %d)", status)
+	case 504:
+		return "路由器响应超时 (HTTP 504)"
+	default:
+		if status > 0 {
+			return fmt.Sprintf("路由器接口返回异常 (HTTP %d)", status)
+		}
+		return "路由器接口返回异常"
+	}
+}
+
 func handleRawError(c *app.RequestContext, err error) {
 	if err == nil {
 		return
@@ -79,7 +104,7 @@ func handleRawError(c *app.RequestContext, err error) {
 		if code == 0 {
 			code = 1006
 		}
-		c.JSON(status, resp.Response{Code: code, Message: biz.Message})
+		c.JSON(status, resp.Response{Code: code, Message: sanitizeUpstreamError(status, biz.Message)})
 		return
 	}
 
@@ -89,17 +114,18 @@ func handleRawError(c *app.RequestContext, err error) {
 	}
 	if stderrors.As(err, &apiErr) {
 		st := apiErr.HTTPStatus()
+		cleanMsg := sanitizeUpstreamError(st, apiErr.Error())
 		switch {
 		case st == 401 || st == 403:
-			resp.Unauthorized(c, apiErr.Error())
+			resp.Unauthorized(c, cleanMsg)
 		case st == 404:
-			resp.NotFound(c, apiErr.Error())
+			resp.NotFound(c, cleanMsg)
 		case st >= 400 && st < 500:
-			resp.BadRequest(c, apiErr.Error())
+			resp.BadRequest(c, cleanMsg)
 		case st == 503 || st == 504:
-			resp.ErrorWithMessage(c, 1007, apiErr.Error())
+			resp.ErrorWithMessage(c, 1007, cleanMsg)
 		default:
-			resp.InternalError(c, apiErr.Error())
+			resp.InternalError(c, cleanMsg)
 		}
 		return
 	}

@@ -83,6 +83,11 @@ func buildOverviewPayload(ctx context.Context, m *ikuai.Manager) ([]byte, error)
 	clientsRaw, _ := m.RawCall(ctx, "GET", "/monitoring/clients-online", map[string]string{"limit": "200"}, nil, false)
 	protosRaw, _ := m.RawCall(ctx, "GET", "/monitoring/protocols", nil, nil, false)
 	noticesRaw, _ := m.RawCall(ctx, "GET", "/log/notice", map[string]string{"limit": "5", "order": "desc", "order_by": "id"}, nil, false)
+	if !hasLogEntries(noticesRaw) {
+		if sysLogs, logErr := m.RawCall(ctx, "GET", "/log/system", map[string]string{"limit": "5", "order": "desc", "order_by": "id"}, nil, false); logErr == nil && hasLogEntries(sysLogs) {
+			noticesRaw = sysLogs
+		}
+	}
 
 	sum, top := summarizeClientList(clientsRaw)
 	combinedIfaces, _ := json.Marshal(map[string]any{
@@ -128,6 +133,31 @@ func fetchDirectResources(ctx context.Context, m *ikuai.Manager, rangeKey string
 		"memory": rawOrDefault(memRaw),
 		"temp":   rawOrDefault(tempRaw),
 	})
+}
+
+func hasLogEntries(raw json.RawMessage) bool {
+	trimmed := strings.TrimSpace(string(raw))
+	if trimmed == "" || trimmed == "null" || trimmed == "[]" || trimmed == "{}" {
+		return false
+	}
+	var arr []any
+	if err := json.Unmarshal(raw, &arr); err == nil {
+		return len(arr) > 0
+	}
+	var top map[string]any
+	if err := json.Unmarshal(raw, &top); err != nil {
+		return false
+	}
+	if v, ok := top["data"].([]any); ok && len(v) > 0 {
+		return true
+	}
+	if v, ok := top["results"].([]any); ok && len(v) > 0 {
+		return true
+	}
+	if v, ok := top["logs"].([]any); ok && len(v) > 0 {
+		return true
+	}
+	return false
 }
 
 func assembleOverviewFromSample(m *ikuai.Manager, s *model.TelemetrySample) ([]byte, error) {
