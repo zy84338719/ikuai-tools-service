@@ -8,6 +8,8 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+
+	ikuaiapi "github.com/zy84338719/ikuai-api"
 )
 
 func TestSessionActionCallAutoLoginAnd1008Retry(t *testing.T) {
@@ -36,19 +38,11 @@ func TestSessionActionCallAutoLoginAnd1008Retry(t *testing.T) {
 				return
 			}
 			if atomic.LoadInt32(&sessionExpiredOnce) == 0 {
-				// Simulate server-side session expiry on first call to verify auto re-login + retry.
 				atomic.StoreInt32(&sessionExpiredOnce, 1)
 				_, _ = w.Write([]byte(`{"code":1008,"message":"会话已过期"}`))
 				return
 			}
-			var body struct {
-				FuncName string         `json:"func_name"`
-				Action   string         `json:"action"`
-				Param    map[string]any `json:"param"`
-			}
-			_ = json.NewDecoder(r.Body).Decode(&body)
-			_ = body
-			_, _ = w.Write([]byte(`{"code":0,"message":"Success","results":{"data":[{"id":1,"name":"jumpserver"}]}}`))
+			_, _ = w.Write([]byte(`{"code":0,"message":"Success","results":{"data":[{"id":1,"name":"jumpserver","status":1,"vnc_port":5901}]}}`))
 		default:
 			w.WriteHeader(http.StatusNotFound)
 		}
@@ -61,16 +55,14 @@ func TestSessionActionCallAutoLoginAnd1008Retry(t *testing.T) {
 	if err != nil {
 		t.Fatalf("BuildFromRouter: %v", err)
 	}
+	defer m.Close()
 
-	raw, err := m.SessionActionCall(context.Background(), "qemu", "show", map[string]any{"TYPE": "total,data"}, false)
+	vms, err := m.VM().List(context.Background())
 	if err != nil {
-		t.Fatalf("SessionActionCall failed: %v", err)
+		t.Fatalf("m.VM().List failed: %v", err)
 	}
-	if err := ParseActionEnvelope(raw); err != nil {
-		t.Fatalf("ParseActionEnvelope failed: %v", err)
-	}
-	if !strings.Contains(string(raw), "jumpserver") {
-		t.Fatalf("unexpected payload: %s", string(raw))
+	if vms.Total != 1 || len(vms.Items) != 1 || vms.Items[0].Name != "jumpserver" {
+		t.Fatalf("unexpected VM list: %+v", vms)
 	}
 	if got := atomic.LoadInt32(&loginCount); got != 2 {
 		t.Fatalf("expected 2 logins (initial + 1008 refresh), got %d", got)
@@ -90,14 +82,27 @@ func TestSessionActionCall404DoesNotTripBreaker(t *testing.T) {
 	if err != nil {
 		t.Fatalf("BuildFromRouter: %v", err)
 	}
+	defer m.Close()
 
 	for i := 0; i < 8; i++ {
 		_, err := m.SessionActionCall(context.Background(), "docker", "show", map[string]any{"TYPE": "docker_status"}, false)
 		if err == nil || !strings.Contains(err.Error(), "404") {
 			t.Fatalf("attempt %d: expected 404 error, got %v", i, err)
 		}
+		var apiErr *ikuaiapi.APIError
+		if _, ok := ikuaiapi.AsBizError(err); !ok || !stdIsAPIError(err, &apiErr) {
+			t.Fatalf("attempt %d: expected typed APIError, got %T %v", i, err, err)
+		}
 		if strings.Contains(err.Error(), "circuit") {
 			t.Fatalf("attempt %d: 404 must NOT open router circuit breaker, got %v", i, err)
 		}
 	}
+}
+
+func stdIsAPIError(err error, target **ikuaiapi.APIError) bool {
+	if e, ok := err.(*ikuaiapi.APIError); ok {
+		*target = e
+		return true
+	}
+	return false
 }

@@ -30,7 +30,7 @@ require (
 	github.com/yi-nology/goagent-kernel v0.101.0
 	github.com/yi-nology/goagent-runtime v0.21.2
 	github.com/zy84338719/ikuai-agent v0.0.0-00010101000000-000000000000
-	github.com/zy84338719/ikuai-api v1.3.5
+	github.com/zy84338719/ikuai-api v1.4.0
 	github.com/zy84338719/ikuai_exporter v1.0.1
 	google.golang.org/protobuf v1.36.12
 	gorm.io/driver/mysql v1.5.7

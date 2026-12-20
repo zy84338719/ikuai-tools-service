@@ -5,7 +5,7 @@ import (
 	"encoding/json"
 	stderrors "errors"
 	"fmt"
-	"net/http"
+	"net/url"
 	"strings"
 	"sync"
 	"time"
@@ -61,15 +61,15 @@ func getAgentDispatcher() AgentDispatcher {
 
 // Manager wraps either a direct v4 SDK client or an Agent-backed router reference.
 type Manager struct {
-	name       string
-	mode       string // "direct" | "agent"
-	agentID    string
-	baseURL    string
-	token      string
-	client     *ikuaiapi.Client
-	api        *service.APIClient
-	webSession *webSession
-	breaker    breaker.Breaker
+	name         string
+	mode         string // "direct" | "agent"
+	agentID      string
+	baseURL      string
+	token        string
+	client       *ikuaiapi.Client
+	api          *service.APIClient
+	actionClient *ikuaiapi.ActionClient
+	breaker      breaker.Breaker
 }
 
 // Registry holds the set of managers, one per configured router.
@@ -144,6 +144,15 @@ func buildDirectManager(name, baseURL, token, username, password string, insecur
 			return nil, err
 		}
 	}
+	actionClient, err := ikuaiapi.NewActionClient(baseURL,
+		ikuaiapi.WithActionCredentials(username, password),
+		ikuaiapi.WithActionTokenFallback(strings.TrimSpace(token)),
+		ikuaiapi.WithActionTimeout(timeout),
+		ikuaiapi.WithActionInsecureSkipVerify(insecure),
+	)
+	if err != nil {
+		return nil, err
+	}
 	br := breaker.NewBreaker(
 		"ikuai:"+name,
 		breaker.WithConsecutiveFailures(5),
@@ -151,13 +160,13 @@ func buildDirectManager(name, baseURL, token, username, password string, insecur
 		breaker.WithProbeTimeout(20*time.Second),
 	)
 	m := &Manager{
-		name:       name,
-		mode:       "direct",
-		baseURL:    baseURL,
-		token:      strings.TrimSpace(token),
-		client:     client,
-		webSession: newWebSession(baseURL, username, password, insecure, timeout),
-		breaker:    br,
+		name:         name,
+		mode:         "direct",
+		baseURL:      baseURL,
+		token:        strings.TrimSpace(token),
+		client:       client,
+		actionClient: actionClient,
+		breaker:      br,
 	}
 	if client != nil {
 		m.api = service.NewAPIClient(client)
@@ -227,17 +236,23 @@ func (r *Registry) Names() []string {
 }
 
 func (r *Registry) Close() {
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	for _, m := range r.managers {
 		if m != nil {
-			_ = m.client.Close(ctx)
+			m.Close()
 		}
 	}
 	r.managers = map[string]*Manager{}
 	r.default_ = ""
+}
+
+func baseHost(rawURL string) string {
+	u, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil {
+		return ""
+	}
+	return u.Hostname()
 }
 
 // --- per-manager accessors ---
@@ -265,27 +280,57 @@ func (m *Manager) IsConnected() bool {
 		}
 		return d.IsAgentOnline(m.agentID)
 	}
-	return m.api != nil || (m.webSession != nil && m.webSession.username != "")
+	return m.api != nil || m.HasWebCredentials()
 }
 
 // BaseHost returns the router IP/hostname (used by VM VNC console hints).
 func (m *Manager) BaseHost() string {
-	if m == nil {
-		return ""
+	if m == nil || m.actionClient == nil {
+		return baseHost(m.baseURL)
 	}
-	return baseHost(m.baseURL)
+	return m.actionClient.BaseHost()
 }
 
 // HasWebCredentials reports whether web admin username/password are configured for /Action/login.
 func (m *Manager) HasWebCredentials() bool {
-	return m != nil && m.webSession != nil && m.webSession.username != "" && m.webSession.password != ""
+	return m != nil && m.actionClient != nil && m.actionClient.HasWebCredentials()
+}
+
+// ActionCaller exposes this manager as a standardized service.ActionCaller so
+// service.DockerService and service.VMService work identically in Direct and Agent modes.
+func (m *Manager) ActionCaller() service.ActionCaller {
+	return service.ActionCallerFunc(func(ctx context.Context, funcName, action string, param any) (json.RawMessage, error) {
+		return m.SessionActionCall(ctx, funcName, action, param, false)
+	})
+}
+
+// Docker returns the standardized ikuai-api DockerService bound to this router manager.
+func (m *Manager) Docker() *service.DockerService {
+	if m == nil {
+		return nil
+	}
+	return service.NewDockerService(m.ActionCaller())
+}
+
+// VM returns the standardized ikuai-api VMService bound to this router manager.
+func (m *Manager) VM() *service.VMService {
+	if m == nil {
+		return nil
+	}
+	return service.NewVMService(m.ActionCaller())
 }
 
 func (m *Manager) Close() {
-	if m != nil && m.client != nil {
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
+	if m == nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if m.client != nil {
 		_ = m.client.Close(ctx)
+	}
+	if m.actionClient != nil {
+		_ = m.actionClient.Close(ctx)
 	}
 }
 
@@ -358,8 +403,9 @@ func (m *Manager) RawCall(
 }
 
 // SessionActionCall invokes POST /Action/call (required for iKuai 4.0 Docker & QEMU Virtual Machine
-// modules). In direct mode it authenticates via POST /Action/login session cookies (with automatic
-// re-login on code=1008). In cross-network Agent mode it proxies through AgentDispatcher.CallRPC.
+// modules). In direct mode it authenticates via ikuaiapi.ActionClient (POST /Action/login session
+// cookies with automatic re-login on code=1008). In cross-network Agent mode it proxies through
+// AgentDispatcher.CallRPC and validates the returned envelope uniformly.
 func (m *Manager) SessionActionCall(ctx context.Context, funcName, action string, param any, dryRun bool) (json.RawMessage, error) {
 	if m == nil {
 		return nil, ErrNotConnected
@@ -372,11 +418,18 @@ func (m *Manager) SessionActionCall(ctx context.Context, funcName, action string
 		if d == nil {
 			return nil, fmt.Errorf("agent hub not initialized")
 		}
-		return d.CallRPC(ctx, m.agentID, "POST", "/Action/call", nil, map[string]any{
+		raw, err := d.CallRPC(ctx, m.agentID, "POST", "/Action/call", nil, map[string]any{
 			"func_name": funcName,
 			"action":    action,
 			"param":     param,
 		}, 0, dryRun)
+		if err != nil || dryRun {
+			return raw, err
+		}
+		if err := ikuaiapi.ParseActionEnvelope(raw); err != nil {
+			return nil, err
+		}
+		return raw, nil
 	}
 	if dryRun {
 		b, _ := json.Marshal(map[string]any{
@@ -389,29 +442,30 @@ func (m *Manager) SessionActionCall(ctx context.Context, funcName, action string
 		})
 		return b, nil
 	}
-	if m.webSession == nil {
+	if m.actionClient == nil {
 		return nil, ErrNotConnected
 	}
 	var (
-		raw    json.RawMessage
-		status int
+		raw           json.RawMessage
+		nonBreakerErr error
 	)
 	err := m.breaker.Do(ctx, func() error {
 		var callErr error
-		raw, status, callErr = m.webSession.Call(ctx, m.token, funcName, action, param)
-		if callErr != nil && status == http.StatusNotFound {
-			// Never trip the router-wide circuit breaker for an unsupported endpoint (404).
-			return nil
+		raw, callErr = m.actionClient.CallAction(ctx, funcName, action, param)
+		if callErr != nil {
+			var apiErr *ikuaiapi.APIError
+			if stderrors.As(callErr, &apiErr) && apiErr.IsNotFound() {
+				// Never trip the router-wide circuit breaker for an unsupported endpoint (404).
+				nonBreakerErr = callErr
+				return nil
+			}
 		}
 		return callErr
 	})
 	if err != nil {
 		return nil, err
 	}
-	if status == http.StatusNotFound {
-		return nil, &httpStatusError{status: http.StatusNotFound, msg: "router /Action/call endpoint returned 404"}
-	}
-	return raw, nil
+	return raw, nonBreakerErr
 }
 
 // EnsureRouterByName resolves a manager by name.
