@@ -55,8 +55,8 @@ func TestAgentHubEndToEndKitexBidiStream(t *testing.T) {
 
 	ctx := context.Background()
 
-	// 1. Mint a one-time enrollment token.
-	enrollTok, _, err := hub.CreateEnrollmentToken(ctx, "branch-e2e", "full_control", time.Hour)
+	// 1. Mint a one-time enrollment token (with router alias).
+	enrollTok, _, err := hub.CreateEnrollmentToken(ctx, "branch-e2e", "上海分部路由", "full_control", time.Hour)
 	if err != nil {
 		t.Fatalf("create enrollment token: %v", err)
 	}

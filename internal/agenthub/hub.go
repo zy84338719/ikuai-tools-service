@@ -137,6 +137,11 @@ func (h *Hub) Connect(stream agent.AgentGatewayService_ConnectServer) error {
 	if old != nil && old != sess {
 		_ = old.stream.Close()
 	}
+	if gdb := db.GetDB(); gdb != nil && ag.RouterName != "" {
+		gdb.WithContext(stream.Context()).Model(&model.Router{}).
+			Where("name = ?", ag.RouterName).
+			Updates(map[string]any{"last_status": "online", "last_seen_at": time.Now()})
+	}
 
 	defer func() {
 		h.mu.Lock()
@@ -147,6 +152,11 @@ func (h *Hub) Connect(stream agent.AgentGatewayService_ConnectServer) error {
 			}
 		}
 		h.mu.Unlock()
+		if gdb := db.GetDB(); gdb != nil && ag.RouterName != "" && !h.IsAgentOnline(ag.ID) {
+			gdb.Model(&model.Router{}).
+				Where("name = ?", ag.RouterName).
+				Updates(map[string]any{"last_status": "offline", "updated_at": time.Now()})
+		}
 		if gdb := db.GetDB(); gdb != nil {
 			gdb.Model(&model.Agent{}).Where("id = ?", ag.ID).Updates(map[string]any{
 				"router_online": false,
@@ -322,6 +332,7 @@ func (h *Hub) authenticateOrEnroll(ctx context.Context, reg *agent.AgentRegister
 			Name:          routerName,
 			Mode:          model.RouterModeAgent,
 			AgentID:       agentID,
+			Comment:       strings.TrimSpace(rec.RouterComment),
 			Status:        1,
 			LastStatus:    "online",
 			LastSeenAt:    time.Now(),
@@ -594,7 +605,7 @@ func (h *Hub) CallRPC(
 // --- Enrollment token & management helpers ---
 
 // CreateEnrollmentToken mints a one-time pairing token valid for ttl.
-func (h *Hub) CreateEnrollmentToken(ctx context.Context, name, permissionMode string, ttl time.Duration) (string, *model.AgentEnrollmentToken, error) {
+func (h *Hub) CreateEnrollmentToken(ctx context.Context, name, routerComment, permissionMode string, ttl time.Duration) (string, *model.AgentEnrollmentToken, error) {
 	gdb := db.GetDB()
 	if gdb == nil {
 		return "", nil, errors.New("database not initialized")
@@ -609,6 +620,7 @@ func (h *Hub) CreateEnrollmentToken(ctx context.Context, name, permissionMode st
 	plain := "ikag_enr_" + randomHex(20)
 	rec := &model.AgentEnrollmentToken{
 		Name:           strings.TrimSpace(name),
+		RouterComment:  strings.TrimSpace(routerComment),
 		TokenPrefix:    plain[:14],
 		TokenHash:      sha256Hex(plain),
 		PermissionMode: perm,

@@ -12,12 +12,24 @@ import (
 
 func routerSvc() *routerapp.Service { return routerapp.NewService() }
 
-// ListRouters lists all configured routers (tokens redacted).
+// ListRouters lists all configured routers (tokens redacted), enriching Agent-backed
+// entries with real-time Kitex stream connectivity from AgentHub.
 func ListRouters(ctx context.Context, c *app.RequestContext) {
 	rs, err := routerSvc().List(ctx)
 	if err != nil {
 		resp.InternalError(c, err.Error())
 		return
+	}
+	if globalAgentHub != nil {
+		for i := range rs {
+			if rs[i].Mode == "agent" {
+				if globalAgentHub.IsAgentOnline(rs[i].AgentID) {
+					rs[i].LastStatus = "online"
+				} else if rs[i].LastStatus == "" || rs[i].LastStatus == "unknown" || rs[i].LastStatus == "online" {
+					rs[i].LastStatus = "offline"
+				}
+			}
+		}
 	}
 	resp.Success(c, rs)
 }
@@ -64,11 +76,28 @@ func TestRouter(ctx context.Context, c *app.RequestContext) {
 		return
 	}
 	if m.IsAgent() {
-		resp.Success(c, map[string]any{
+		respData := map[string]any{
 			"router_id": name,
+			"agent_id":  m.AgentID(),
 			"mode":      "agent",
 			"online":    m.IsConnected(),
-		})
+		}
+		if globalAgentHub != nil {
+			if list, err := globalAgentHub.ListAgents(ctx); err == nil {
+				for _, ag := range list {
+					if ag.ID == m.AgentID() || ag.RouterName == name {
+						respData["permission_mode"] = ag.PermissionMode
+						respData["local_permission_mode"] = ag.LocalPermissionMode
+						respData["effective_permission"] = ag.EffectivePermission
+						respData["router_online"] = ag.RouterOnline
+						respData["hostname"] = ag.Hostname
+						respData["buffered_reports"] = ag.BufferedReports
+						break
+					}
+				}
+			}
+		}
+		resp.Success(c, respData)
 		return
 	}
 	start := time.Now()

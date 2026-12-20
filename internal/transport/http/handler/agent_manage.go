@@ -42,6 +42,7 @@ func CreateEnrollmentToken(ctx context.Context, c *app.RequestContext) {
 	}
 	var req struct {
 		Name           string `json:"name"`
+		RouterComment  string `json:"router_comment"`
 		PermissionMode string `json:"permission_mode"`
 		TTLHours       int    `json:"ttl_hours"`
 	}
@@ -52,7 +53,7 @@ func CreateEnrollmentToken(ctx context.Context, c *app.RequestContext) {
 	if req.PermissionMode == "" {
 		req.PermissionMode = "read_proxy"
 	}
-	plain, rec, err := globalAgentHub.CreateEnrollmentToken(ctx, req.Name, req.PermissionMode, time.Duration(req.TTLHours)*time.Hour)
+	plain, rec, err := globalAgentHub.CreateEnrollmentToken(ctx, req.Name, req.RouterComment, req.PermissionMode, time.Duration(req.TTLHours)*time.Hour)
 	if err != nil {
 		resp.InternalError(c, err.Error())
 		return
@@ -61,6 +62,7 @@ func CreateEnrollmentToken(ctx context.Context, c *app.RequestContext) {
 		"token":           plain,
 		"token_prefix":    rec.TokenPrefix,
 		"name":            rec.Name,
+		"router_comment":  rec.RouterComment,
 		"permission_mode": rec.PermissionMode,
 		"expires_at":      rec.ExpiresAt,
 	})

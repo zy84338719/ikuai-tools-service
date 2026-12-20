@@ -11,6 +11,7 @@ import (
 type AgentEnrollmentToken struct {
 	ID             uint       `gorm:"primaryKey" json:"id"`
 	Name           string     `gorm:"size:64;not null" json:"name"`
+	RouterComment  string     `gorm:"size:255" json:"router_comment"`
 	TokenPrefix    string     `gorm:"size:16;not null" json:"token_prefix"`
 	TokenHash      string     `gorm:"uniqueIndex;size:64;not null" json:"-"`
 	PermissionMode string     `gorm:"size:32;default:read_proxy" json:"permission_mode"`
