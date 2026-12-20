@@ -5,98 +5,216 @@ import (
 	"strconv"
 
 	"github.com/cloudwego/hertz/pkg/app"
-	"github.com/zy84338719/ikuai-tools-service/internal/pkg/resp"
 )
 
-// ── Security extras: MAC filter rules ─────────────────────────────────────────
+// ── Security extras: MAC filter rules & URL filtering (black/keywords/redirect/replace) ──
+// All routed through rawCall so both Direct and cross-network Agent routers work seamlessly.
 
 func ListMacRules(ctx context.Context, c *app.RequestContext) {
-	api := ikuaiAPI(c); if api == nil { return }
-	data, err := api.Security().ListSecurityMacRules(ctx, nil)
-	if err != nil { resp.InternalError(c, err.Error()); return }
-	resp.Success(c, data)
+	rawCall(ctx, c, "GET", "/security/mac-rules", queryParamsMap(c), nil)
 }
 func AddMacRules(ctx context.Context, c *app.RequestContext) {
 	var req map[string]any
-	if err := c.BindAndValidate(&req); err != nil { resp.BadRequest(c, err.Error()); return }
-	api := ikuaiAPI(c); if api == nil { return }
-	id, err := api.Security().CreateSecurityMacRules(ctx, req)
-	if err != nil { resp.InternalError(c, err.Error()); return }
-	resp.Success(c, map[string]int64{"id": id})
+	if err := c.BindAndValidate(&req); err != nil {
+		return
+	}
+	rawCall(ctx, c, "POST", "/security/mac-rules", nil, req)
 }
 func EditMacRules(ctx context.Context, c *app.RequestContext) {
 	var req map[string]any
-	if err := c.BindAndValidate(&req); err != nil { resp.BadRequest(c, err.Error()); return }
-	api := ikuaiAPI(c); if api == nil { return }
-	if err := api.Security().UpdateSecurityMacRules(ctx, req); err != nil { resp.InternalError(c, err.Error()); return }
-	resp.Success(c, nil)
+	if err := c.BindAndValidate(&req); err != nil {
+		return
+	}
+	rawCall(ctx, c, "PUT", "/security/mac-rules", nil, req)
 }
 func DeleteMacRules(ctx context.Context, c *app.RequestContext) {
-	id, err := strconv.ParseInt(string(c.Param("id")), 10, 64)
-	if err != nil { resp.BadRequest(c, "invalid id"); return }
-	api := ikuaiAPI(c); if api == nil { return }
-	if err := api.Security().DeleteSecurityMacRules(ctx, id); err != nil { resp.InternalError(c, err.Error()); return }
-	resp.Success(c, nil)
+	id := string(c.Param("id"))
+	if _, err := strconv.ParseInt(id, 10, 64); err != nil {
+		return
+	}
+	rawCall(ctx, c, "DELETE", "/security/mac-rules/"+id, nil, nil)
+}
+
+// URL Blacklist (/security/url-black-rules)
+func ListURLBlackRules(ctx context.Context, c *app.RequestContext) {
+	rawCall(ctx, c, "GET", "/security/url-black-rules", queryParamsMap(c), nil)
+}
+func AddURLBlackRules(ctx context.Context, c *app.RequestContext) {
+	var req map[string]any
+	if err := c.BindAndValidate(&req); err != nil {
+		return
+	}
+	rawCall(ctx, c, "POST", "/security/url-black-rules", nil, req)
+}
+func EditURLBlackRules(ctx context.Context, c *app.RequestContext) {
+	var req map[string]any
+	if err := c.BindAndValidate(&req); err != nil {
+		return
+	}
+	rawCall(ctx, c, "PUT", "/security/url-black-rules", nil, req)
+}
+func PatchURLBlackRules(ctx context.Context, c *app.RequestContext) {
+	var req map[string]any
+	if err := c.BindAndValidate(&req); err != nil {
+		return
+	}
+	rawCall(ctx, c, "PATCH", "/security/url-black-rules", nil, req)
+}
+func DeleteURLBlackRules(ctx context.Context, c *app.RequestContext) {
+	id := string(c.Param("id"))
+	if _, err := strconv.ParseInt(id, 10, 64); err != nil {
+		return
+	}
+	rawCall(ctx, c, "DELETE", "/security/url-black-rules/"+id, nil, nil)
+}
+
+// URL Keywords (/security/url-keywords-rules)
+func ListURLKeywordsRules(ctx context.Context, c *app.RequestContext) {
+	rawCall(ctx, c, "GET", "/security/url-keywords-rules", queryParamsMap(c), nil)
+}
+func AddURLKeywordsRules(ctx context.Context, c *app.RequestContext) {
+	var req map[string]any
+	if err := c.BindAndValidate(&req); err != nil {
+		return
+	}
+	rawCall(ctx, c, "POST", "/security/url-keywords-rules", nil, req)
+}
+func EditURLKeywordsRules(ctx context.Context, c *app.RequestContext) {
+	var req map[string]any
+	if err := c.BindAndValidate(&req); err != nil {
+		return
+	}
+	rawCall(ctx, c, "PUT", "/security/url-keywords-rules", nil, req)
+}
+func PatchURLKeywordsRules(ctx context.Context, c *app.RequestContext) {
+	var req map[string]any
+	if err := c.BindAndValidate(&req); err != nil {
+		return
+	}
+	rawCall(ctx, c, "PATCH", "/security/url-keywords-rules", nil, req)
+}
+func DeleteURLKeywordsRules(ctx context.Context, c *app.RequestContext) {
+	id := string(c.Param("id"))
+	if _, err := strconv.ParseInt(id, 10, 64); err != nil {
+		return
+	}
+	rawCall(ctx, c, "DELETE", "/security/url-keywords-rules/"+id, nil, nil)
+}
+
+// URL Redirect (/security/url-redirect-rules)
+func ListURLRedirectRules(ctx context.Context, c *app.RequestContext) {
+	rawCall(ctx, c, "GET", "/security/url-redirect-rules", queryParamsMap(c), nil)
+}
+func AddURLRedirectRules(ctx context.Context, c *app.RequestContext) {
+	var req map[string]any
+	if err := c.BindAndValidate(&req); err != nil {
+		return
+	}
+	rawCall(ctx, c, "POST", "/security/url-redirect-rules", nil, req)
+}
+func EditURLRedirectRules(ctx context.Context, c *app.RequestContext) {
+	var req map[string]any
+	if err := c.BindAndValidate(&req); err != nil {
+		return
+	}
+	rawCall(ctx, c, "PUT", "/security/url-redirect-rules", nil, req)
+}
+func PatchURLRedirectRules(ctx context.Context, c *app.RequestContext) {
+	var req map[string]any
+	if err := c.BindAndValidate(&req); err != nil {
+		return
+	}
+	rawCall(ctx, c, "PATCH", "/security/url-redirect-rules", nil, req)
+}
+func DeleteURLRedirectRules(ctx context.Context, c *app.RequestContext) {
+	id := string(c.Param("id"))
+	if _, err := strconv.ParseInt(id, 10, 64); err != nil {
+		return
+	}
+	rawCall(ctx, c, "DELETE", "/security/url-redirect-rules/"+id, nil, nil)
+}
+
+// URL Replace (/security/url-replace-rules)
+func ListURLReplaceRules(ctx context.Context, c *app.RequestContext) {
+	rawCall(ctx, c, "GET", "/security/url-replace-rules", queryParamsMap(c), nil)
+}
+func AddURLReplaceRules(ctx context.Context, c *app.RequestContext) {
+	var req map[string]any
+	if err := c.BindAndValidate(&req); err != nil {
+		return
+	}
+	rawCall(ctx, c, "POST", "/security/url-replace-rules", nil, req)
+}
+func EditURLReplaceRules(ctx context.Context, c *app.RequestContext) {
+	var req map[string]any
+	if err := c.BindAndValidate(&req); err != nil {
+		return
+	}
+	rawCall(ctx, c, "PUT", "/security/url-replace-rules", nil, req)
+}
+func PatchURLReplaceRules(ctx context.Context, c *app.RequestContext) {
+	var req map[string]any
+	if err := c.BindAndValidate(&req); err != nil {
+		return
+	}
+	rawCall(ctx, c, "PATCH", "/security/url-replace-rules", nil, req)
+}
+func DeleteURLReplaceRules(ctx context.Context, c *app.RequestContext) {
+	id := string(c.Param("id"))
+	if _, err := strconv.ParseInt(id, 10, 64); err != nil {
+		return
+	}
+	rawCall(ctx, c, "DELETE", "/security/url-replace-rules/"+id, nil, nil)
 }
 
 // ── Routing extras: load-balance / app-protocol rules ─────────────────────────
 
-// Load balance (multi-WAN)
 func ListLoadBalance(ctx context.Context, c *app.RequestContext) {
-	api := ikuaiAPI(c); if api == nil { return }
-	data, err := api.Routing().ListRoutingLoadBalanceRules(ctx, nil)
-	if err != nil { resp.InternalError(c, err.Error()); return }
-	resp.Success(c, data)
+	rawCall(ctx, c, "GET", "/routing/load-balance-rules", queryParamsMap(c), nil)
 }
 func AddLoadBalance(ctx context.Context, c *app.RequestContext) {
 	var req map[string]any
-	if err := c.BindAndValidate(&req); err != nil { resp.BadRequest(c, err.Error()); return }
-	api := ikuaiAPI(c); if api == nil { return }
-	id, err := api.Routing().CreateRoutingLoadBalanceRules(ctx, req)
-	if err != nil { resp.InternalError(c, err.Error()); return }
-	resp.Success(c, map[string]int64{"id": id})
+	if err := c.BindAndValidate(&req); err != nil {
+		return
+	}
+	rawCall(ctx, c, "POST", "/routing/load-balance-rules", nil, req)
 }
 func EditLoadBalance(ctx context.Context, c *app.RequestContext) {
 	var req map[string]any
-	if err := c.BindAndValidate(&req); err != nil { resp.BadRequest(c, err.Error()); return }
-	api := ikuaiAPI(c); if api == nil { return }
-	if err := api.Routing().UpdateRoutingLoadBalanceRules(ctx, req); err != nil { resp.InternalError(c, err.Error()); return }
-	resp.Success(c, nil)
+	if err := c.BindAndValidate(&req); err != nil {
+		return
+	}
+	rawCall(ctx, c, "PUT", "/routing/load-balance-rules", nil, req)
 }
 func DeleteLoadBalance(ctx context.Context, c *app.RequestContext) {
-	id, err := strconv.ParseInt(string(c.Param("id")), 10, 64)
-	if err != nil { resp.BadRequest(c, "invalid id"); return }
-	api := ikuaiAPI(c); if api == nil { return }
-	if err := api.Routing().DeleteRoutingLoadBalanceRules(ctx, id); err != nil { resp.InternalError(c, err.Error()); return }
-	resp.Success(c, nil)
+	id := string(c.Param("id"))
+	if _, err := strconv.ParseInt(id, 10, 64); err != nil {
+		return
+	}
+	rawCall(ctx, c, "DELETE", "/routing/load-balance-rules/"+id, nil, nil)
 }
 
-// App-protocol routing
 func ListAppProtocols(ctx context.Context, c *app.RequestContext) {
-	api := ikuaiAPI(c); if api == nil { return }
-	data, err := api.Routing().ListRoutingAppProtocols(ctx, nil)
-	if err != nil { resp.InternalError(c, err.Error()); return }
-	resp.Success(c, data)
+	rawCall(ctx, c, "GET", "/routing/app-protocols", queryParamsMap(c), nil)
 }
 func AddAppProtocols(ctx context.Context, c *app.RequestContext) {
 	var req map[string]any
-	if err := c.BindAndValidate(&req); err != nil { resp.BadRequest(c, err.Error()); return }
-	api := ikuaiAPI(c); if api == nil { return }
-	id, err := api.Routing().CreateRoutingAppProtocols(ctx, req)
-	if err != nil { resp.InternalError(c, err.Error()); return }
-	resp.Success(c, map[string]int64{"id": id})
+	if err := c.BindAndValidate(&req); err != nil {
+		return
+	}
+	rawCall(ctx, c, "POST", "/routing/app-protocols", nil, req)
 }
 func EditAppProtocols(ctx context.Context, c *app.RequestContext) {
 	var req map[string]any
-	if err := c.BindAndValidate(&req); err != nil { resp.BadRequest(c, err.Error()); return }
-	api := ikuaiAPI(c); if api == nil { return }
-	if err := api.Routing().UpdateRoutingAppProtocols(ctx, req); err != nil { resp.InternalError(c, err.Error()); return }
-	resp.Success(c, nil)
+	if err := c.BindAndValidate(&req); err != nil {
+		return
+	}
+	rawCall(ctx, c, "PUT", "/routing/app-protocols", nil, req)
 }
 func DeleteAppProtocols(ctx context.Context, c *app.RequestContext) {
-	id, err := strconv.ParseInt(string(c.Param("id")), 10, 64)
-	if err != nil { resp.BadRequest(c, "invalid id"); return }
-	api := ikuaiAPI(c); if api == nil { return }
-	if err := api.Routing().DeleteRoutingAppProtocols(ctx, id); err != nil { resp.InternalError(c, err.Error()); return }
-	resp.Success(c, nil)
+	id := string(c.Param("id"))
+	if _, err := strconv.ParseInt(id, 10, 64); err != nil {
+		return
+	}
+	rawCall(ctx, c, "DELETE", "/routing/app-protocols/"+id, nil, nil)
 }

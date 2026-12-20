@@ -687,27 +687,17 @@ func ChatStream(ctx context.Context, c *app.RequestContext) {
 		}
 	}
 
-	oaiMsgs := []map[string]string{
+	oaiMsgs := []map[string]any{
 		{
 			"role": "system",
-			"content": "你是爱快路由器（iKuai v4）网络排障与运维 AI 助手。请结合下面提供的路由器实时状态数据，用简洁、准确的中文回答用户的网络问题。当前路由器状态 JSON：\n" + routerCtx,
+			"content": "你是爱快路由器（iKuai v4）网络排障与运维 AI 助手。\n" +
+				"你可以调用只读工具实时查询在线终端、端口映射、Docker 容器、WOL 设备与路由体检结果；\n" +
+				"对于封禁/解封终端、踢下线、远程唤醒、新增端口映射、重拨 WAN 等写操作，请调用对应的提议工具生成确认卡片，由用户点击确认后再执行。\n" +
+				"请用简洁、准确的中文回答。\n当前路由器状态摘要 JSON：\n" + routerCtx,
 		},
 	}
 	for _, hm := range history {
-		oaiMsgs = append(oaiMsgs, map[string]string{"role": hm.Role, "content": hm.Content})
-	}
-
-	reqBody, _ := json.Marshal(map[string]any{
-		"model":    cfg.Model,
-		"stream":   true,
-		"messages": oaiMsgs,
-	})
-
-	u := strings.TrimRight(cfg.BaseURL, "/") + "/chat/completions"
-	upReq, _ := http.NewRequestWithContext(ctx, "POST", u, bytes.NewReader(reqBody))
-	upReq.Header.Set("Content-Type", "application/json")
-	if apiKey != "" {
-		upReq.Header.Set("Authorization", "Bearer "+apiKey)
+		oaiMsgs = append(oaiMsgs, map[string]any{"role": hm.Role, "content": hm.Content})
 	}
 
 	c.SetContentType("text/event-stream; charset=utf-8")
@@ -716,49 +706,210 @@ func ChatStream(ctx context.Context, c *app.RequestContext) {
 	c.Flush()
 
 	cli := &http.Client{Timeout: 120 * time.Second}
-	upResp, err := cli.Do(upReq)
-	if err != nil {
-		b, _ := json.Marshal(map[string]string{"error": err.Error()})
-		_, _ = fmt.Fprintf(c, "event: error\ndata: %s\n\n", b)
-		c.Flush()
-		return
-	}
-	defer func() { _ = upResp.Body.Close() }()
-
-	if upResp.StatusCode >= 400 {
-		body, _ := io.ReadAll(io.LimitReader(upResp.Body, 4096))
-		b, _ := json.Marshal(map[string]string{"error": fmt.Sprintf("LLM HTTP %d: %s", upResp.StatusCode, string(body))})
-		_, _ = fmt.Fprintf(c, "event: error\ndata: %s\n\n", b)
-		c.Flush()
-		return
-	}
-
+	u := strings.TrimRight(cfg.BaseURL, "/") + "/chat/completions"
 	var fullReply strings.Builder
-	scanner := bufio.NewScanner(upResp.Body)
-	scanner.Buffer(make([]byte, 0, 64*1024), 512*1024)
-	for scanner.Scan() {
-		line := strings.TrimSpace(scanner.Text())
-		if !strings.HasPrefix(line, "data:") {
-			continue
+
+	// Multi-turn OpenAI tool-calling loop (up to 4 rounds).
+	for round := 0; round < 4; round++ {
+		reqBody, _ := json.Marshal(map[string]any{
+			"model":    cfg.Model,
+			"stream":   true,
+			"messages": oaiMsgs,
+			"tools":    aiToolDefinitions(),
+		})
+		upReq, _ := http.NewRequestWithContext(ctx, "POST", u, bytes.NewReader(reqBody))
+		upReq.Header.Set("Content-Type", "application/json")
+		if apiKey != "" {
+			upReq.Header.Set("Authorization", "Bearer "+apiKey)
 		}
-		data := strings.TrimSpace(strings.TrimPrefix(line, "data:"))
-		if data == "[DONE]" {
+
+		upResp, err := cli.Do(upReq)
+		if err != nil {
+			b, _ := json.Marshal(map[string]string{"error": err.Error()})
+			_, _ = fmt.Fprintf(c, "event: error\ndata: %s\n\n", b)
+			c.Flush()
+			return
+		}
+
+		if upResp.StatusCode >= 400 {
+			body, _ := io.ReadAll(io.LimitReader(upResp.Body, 4096))
+			_ = upResp.Body.Close()
+			// Fallback gracefully if an older OpenAI-compatible proxy rejects `tools`.
+			if round == 0 && strings.Contains(strings.ToLower(string(body)), "tool") {
+				fallbackBody, _ := json.Marshal(map[string]any{
+					"model":    cfg.Model,
+					"stream":   true,
+					"messages": oaiMsgs,
+				})
+				fbReq, _ := http.NewRequestWithContext(ctx, "POST", u, bytes.NewReader(fallbackBody))
+				fbReq.Header.Set("Content-Type", "application/json")
+				if apiKey != "" {
+					fbReq.Header.Set("Authorization", "Bearer "+apiKey)
+				}
+				upResp, err = cli.Do(fbReq)
+				if err != nil || upResp.StatusCode >= 400 {
+					msg := "LLM request failed"
+					if err != nil {
+						msg = err.Error()
+					} else {
+						fbBody, _ := io.ReadAll(io.LimitReader(upResp.Body, 4096))
+						_ = upResp.Body.Close()
+						msg = fmt.Sprintf("LLM HTTP %d: %s", upResp.StatusCode, string(fbBody))
+					}
+					b, _ := json.Marshal(map[string]string{"error": msg})
+					_, _ = fmt.Fprintf(c, "event: error\ndata: %s\n\n", b)
+					c.Flush()
+					return
+				}
+			} else {
+				b, _ := json.Marshal(map[string]string{"error": fmt.Sprintf("LLM HTTP %d: %s", upResp.StatusCode, string(body))})
+				_, _ = fmt.Fprintf(c, "event: error\ndata: %s\n\n", b)
+				c.Flush()
+				return
+			}
+		}
+
+		var roundText strings.Builder
+		type toolAcc struct {
+			ID   string
+			Name string
+			Args strings.Builder
+		}
+		toolMap := map[int]*toolAcc{}
+		var toolOrder []int
+
+		scanner := bufio.NewScanner(upResp.Body)
+		scanner.Buffer(make([]byte, 0, 64*1024), 512*1024)
+		for scanner.Scan() {
+			line := strings.TrimSpace(scanner.Text())
+			if !strings.HasPrefix(line, "data:") {
+				continue
+			}
+			data := strings.TrimSpace(strings.TrimPrefix(line, "data:"))
+			if data == "[DONE]" {
+				break
+			}
+			var chunk struct {
+				Choices []struct {
+					Delta struct {
+						Content   string `json:"content"`
+						ToolCalls []struct {
+							Index    int    `json:"index"`
+							ID       string `json:"id"`
+							Function struct {
+								Name      string `json:"name"`
+								Arguments string `json:"arguments"`
+							} `json:"function"`
+						} `json:"tool_calls"`
+					} `json:"delta"`
+				} `json:"choices"`
+			}
+			if err := json.Unmarshal([]byte(data), &chunk); err == nil && len(chunk.Choices) > 0 {
+				d := chunk.Choices[0].Delta
+				if d.Content != "" {
+					roundText.WriteString(d.Content)
+					fullReply.WriteString(d.Content)
+					b, _ := json.Marshal(map[string]string{"delta": d.Content})
+					_, _ = fmt.Fprintf(c, "event: delta\ndata: %s\n\n", b)
+					c.Flush()
+				}
+				for _, tc := range d.ToolCalls {
+					acc, exists := toolMap[tc.Index]
+					if !exists {
+						acc = &toolAcc{}
+						toolMap[tc.Index] = acc
+						toolOrder = append(toolOrder, tc.Index)
+					}
+					if tc.ID != "" {
+						acc.ID = tc.ID
+					}
+					if tc.Function.Name != "" {
+						acc.Name += tc.Function.Name
+					}
+					if tc.Function.Arguments != "" {
+						acc.Args.WriteString(tc.Function.Arguments)
+					}
+				}
+			}
+		}
+		_ = upResp.Body.Close()
+
+		if len(toolOrder) == 0 {
 			break
 		}
-		var chunk struct {
-			Choices []struct {
-				Delta struct {
-					Content string `json:"content"`
-				} `json:"delta"`
-			} `json:"choices"`
-		}
-		if err := json.Unmarshal([]byte(data), &chunk); err == nil && len(chunk.Choices) > 0 {
-			if delta := chunk.Choices[0].Delta.Content; delta != "" {
-				fullReply.WriteString(delta)
-				b, _ := json.Marshal(map[string]string{"delta": delta})
-				_, _ = fmt.Fprintf(c, "event: delta\ndata: %s\n\n", b)
-				c.Flush()
+
+		// Append assistant tool_calls turn to conversation context.
+		tcPayload := make([]map[string]any, 0, len(toolOrder))
+		assistantToolCalls := make([]map[string]any, 0, len(toolOrder))
+		for _, idx := range toolOrder {
+			acc := toolMap[idx]
+			if acc.ID == "" {
+				acc.ID = "call_" + uuid.NewString()[:8]
 			}
+			assistantToolCalls = append(assistantToolCalls, map[string]any{
+				"id":   acc.ID,
+				"type": "function",
+				"function": map[string]any{
+					"name":      acc.Name,
+					"arguments": acc.Args.String(),
+				},
+			})
+		}
+		astMsg := map[string]any{
+			"role":       "assistant",
+			"content":    roundText.String(),
+			"tool_calls": assistantToolCalls,
+		}
+		oaiMsgs = append(oaiMsgs, astMsg)
+
+		for _, idx := range toolOrder {
+			acc := toolMap[idx]
+			argsStr := acc.Args.String()
+			tcPayload = append(tcPayload, map[string]any{
+				"id":     acc.ID,
+				"name":   acc.Name,
+				"status": "running",
+			})
+			if isWriteAITool(acc.Name) {
+				act, propErr := proposeWriteTool(sid, routerName, acc.Name, argsStr)
+				if propErr != nil {
+					resText := "工具参数校验失败: " + propErr.Error()
+					rb, _ := json.Marshal(map[string]any{"id": acc.ID, "name": acc.Name, "ok": false, "summary": resText})
+					_, _ = fmt.Fprintf(c, "event: tool_result\ndata: %s\n\n", rb)
+					c.Flush()
+					oaiMsgs = append(oaiMsgs, map[string]any{"role": "tool", "tool_call_id": acc.ID, "content": resText})
+					continue
+				}
+				ab, _ := json.Marshal(act)
+				_, _ = fmt.Fprintf(c, "event: action\ndata: %s\n\n", ab)
+				c.Flush()
+				oaiMsgs = append(oaiMsgs, map[string]any{
+					"role":         "tool",
+					"tool_call_id": acc.ID,
+					"content":      fmt.Sprintf("已生成待用户确认的操作卡片（%s: %s），尚未执行。请提醒用户核对并点击卡片上的「确认执行」按钮。", act.ID, act.Title),
+				})
+				continue
+			}
+
+			// Read-only tool auto-execution.
+			tb, _ := json.Marshal(map[string]any{"id": acc.ID, "name": acc.Name, "status": "running"})
+			_, _ = fmt.Fprintf(c, "event: tool_call\ndata: %s\n\n", tb)
+			c.Flush()
+
+			toolCtx, cancel := context.WithTimeout(ctx, 12*time.Second)
+			out, execErr := executeReadTool(toolCtx, routerName, acc.Name, argsStr)
+			cancel()
+			if execErr != nil {
+				out = "执行失败: " + execErr.Error()
+			}
+			summary := "已完成"
+			if execErr != nil {
+				summary = execErr.Error()
+			}
+			rb, _ := json.Marshal(map[string]any{"id": acc.ID, "name": acc.Name, "ok": execErr == nil, "summary": summary})
+			_, _ = fmt.Fprintf(c, "event: tool_result\ndata: %s\n\n", rb)
+			c.Flush()
+			oaiMsgs = append(oaiMsgs, map[string]any{"role": "tool", "tool_call_id": acc.ID, "content": out})
 		}
 	}
 

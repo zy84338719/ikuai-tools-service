@@ -2,162 +2,198 @@ package handler
 
 import (
 	"context"
-	"strconv"
+	"strings"
 
 	"github.com/cloudwego/hertz/pkg/app"
 	"github.com/zy84338719/ikuai-tools-service/internal/pkg/resp"
 )
 
-// ── Object groups: MAC / Domain / Port / Protocol / Time ──────────────────────
-// These complement the existing IP/IPv6 object groups and serve as the
-// building blocks referenced by ACL / routing rules.
+// ── All 7 Object Groups (IP / IPv6 / MAC / Domain / Port / Protocol / Time) + Reverse Reference Lookup ──
+// Routed through rawCall so both Direct and cross-network Agent routers work seamlessly.
 
-// MAC objects
+func ListIP6Objects(ctx context.Context, c *app.RequestContext) {
+	rawCall(ctx, c, "GET", "/objects/ip6-objects", queryParamsMap(c), nil)
+}
+func AddIP6Objects(ctx context.Context, c *app.RequestContext) {
+	var req map[string]any
+	if err := c.BindAndValidate(&req); err != nil {
+		return
+	}
+	rawCall(ctx, c, "POST", "/objects/ip6-objects", nil, req)
+}
+func EditIP6Objects(ctx context.Context, c *app.RequestContext) {
+	var req map[string]any
+	if err := c.BindAndValidate(&req); err != nil {
+		return
+	}
+	rawCall(ctx, c, "PUT", "/objects/ip6-objects", nil, req)
+}
+func DeleteIP6Objects(ctx context.Context, c *app.RequestContext) {
+	id := strings.TrimSpace(string(c.Param("id")))
+	if id == "" {
+		resp.BadRequest(c, "invalid id")
+		return
+	}
+	rawCall(ctx, c, "DELETE", "/objects/ip6-objects/"+id, nil, nil)
+}
+
 func ListMacObjects(ctx context.Context, c *app.RequestContext) {
-	api := ikuaiAPI(c); if api == nil { return }
-	data, err := api.Objects().ListObjectsMacObjects(ctx, nil)
-	if err != nil { resp.InternalError(c, err.Error()); return }
-	resp.Success(c, data)
+	rawCall(ctx, c, "GET", "/objects/mac-objects", queryParamsMap(c), nil)
 }
 func AddMacObjects(ctx context.Context, c *app.RequestContext) {
 	var req map[string]any
-	if err := c.BindAndValidate(&req); err != nil { resp.BadRequest(c, err.Error()); return }
-	api := ikuaiAPI(c); if api == nil { return }
-	id, err := api.Objects().CreateObjectsMacObjects(ctx, req)
-	if err != nil { resp.InternalError(c, err.Error()); return }
-	resp.Success(c, map[string]int64{"id": id})
+	if err := c.BindAndValidate(&req); err != nil {
+		return
+	}
+	rawCall(ctx, c, "POST", "/objects/mac-objects", nil, req)
 }
 func EditMacObjects(ctx context.Context, c *app.RequestContext) {
 	var req map[string]any
-	if err := c.BindAndValidate(&req); err != nil { resp.BadRequest(c, err.Error()); return }
-	api := ikuaiAPI(c); if api == nil { return }
-	if err := api.Objects().UpdateObjectsMacObjects(ctx, req); err != nil { resp.InternalError(c, err.Error()); return }
-	resp.Success(c, nil)
+	if err := c.BindAndValidate(&req); err != nil {
+		return
+	}
+	rawCall(ctx, c, "PUT", "/objects/mac-objects", nil, req)
 }
 func DeleteMacObjects(ctx context.Context, c *app.RequestContext) {
-	id, err := strconv.ParseInt(string(c.Param("id")), 10, 64)
-	if err != nil { resp.BadRequest(c, "invalid id"); return }
-	api := ikuaiAPI(c); if api == nil { return }
-	if err := api.Objects().DeleteObjectsMacObjects(ctx, id); err != nil { resp.InternalError(c, err.Error()); return }
-	resp.Success(c, nil)
+	id := strings.TrimSpace(string(c.Param("id")))
+	if id == "" {
+		resp.BadRequest(c, "invalid id")
+		return
+	}
+	rawCall(ctx, c, "DELETE", "/objects/mac-objects/"+id, nil, nil)
 }
 
-// Domain objects
 func ListDomainObjects(ctx context.Context, c *app.RequestContext) {
-	api := ikuaiAPI(c); if api == nil { return }
-	data, err := api.Objects().ListObjectsDomainObjects(ctx, nil)
-	if err != nil { resp.InternalError(c, err.Error()); return }
-	resp.Success(c, data)
+	rawCall(ctx, c, "GET", "/objects/domain-objects", queryParamsMap(c), nil)
 }
 func AddDomainObjects(ctx context.Context, c *app.RequestContext) {
 	var req map[string]any
-	if err := c.BindAndValidate(&req); err != nil { resp.BadRequest(c, err.Error()); return }
-	api := ikuaiAPI(c); if api == nil { return }
-	id, err := api.Objects().CreateObjectsDomainObjects(ctx, req)
-	if err != nil { resp.InternalError(c, err.Error()); return }
-	resp.Success(c, map[string]int64{"id": id})
+	if err := c.BindAndValidate(&req); err != nil {
+		return
+	}
+	rawCall(ctx, c, "POST", "/objects/domain-objects", nil, req)
 }
 func EditDomainObjects(ctx context.Context, c *app.RequestContext) {
 	var req map[string]any
-	if err := c.BindAndValidate(&req); err != nil { resp.BadRequest(c, err.Error()); return }
-	api := ikuaiAPI(c); if api == nil { return }
-	if err := api.Objects().UpdateObjectsDomainObjects(ctx, req); err != nil { resp.InternalError(c, err.Error()); return }
-	resp.Success(c, nil)
+	if err := c.BindAndValidate(&req); err != nil {
+		return
+	}
+	rawCall(ctx, c, "PUT", "/objects/domain-objects", nil, req)
 }
 func DeleteDomainObjects(ctx context.Context, c *app.RequestContext) {
-	id, err := strconv.ParseInt(string(c.Param("id")), 10, 64)
-	if err != nil { resp.BadRequest(c, "invalid id"); return }
-	api := ikuaiAPI(c); if api == nil { return }
-	if err := api.Objects().DeleteObjectsDomainObjects(ctx, id); err != nil { resp.InternalError(c, err.Error()); return }
-	resp.Success(c, nil)
+	id := strings.TrimSpace(string(c.Param("id")))
+	if id == "" {
+		resp.BadRequest(c, "invalid id")
+		return
+	}
+	rawCall(ctx, c, "DELETE", "/objects/domain-objects/"+id, nil, nil)
 }
 
-// Port objects
 func ListPortObjects(ctx context.Context, c *app.RequestContext) {
-	api := ikuaiAPI(c); if api == nil { return }
-	data, err := api.Objects().ListObjectsPortObjects(ctx, nil)
-	if err != nil { resp.InternalError(c, err.Error()); return }
-	resp.Success(c, data)
+	rawCall(ctx, c, "GET", "/objects/port-objects", queryParamsMap(c), nil)
 }
 func AddPortObjects(ctx context.Context, c *app.RequestContext) {
 	var req map[string]any
-	if err := c.BindAndValidate(&req); err != nil { resp.BadRequest(c, err.Error()); return }
-	api := ikuaiAPI(c); if api == nil { return }
-	id, err := api.Objects().CreateObjectsPortObjects(ctx, req)
-	if err != nil { resp.InternalError(c, err.Error()); return }
-	resp.Success(c, map[string]int64{"id": id})
+	if err := c.BindAndValidate(&req); err != nil {
+		return
+	}
+	rawCall(ctx, c, "POST", "/objects/port-objects", nil, req)
 }
 func EditPortObjects(ctx context.Context, c *app.RequestContext) {
 	var req map[string]any
-	if err := c.BindAndValidate(&req); err != nil { resp.BadRequest(c, err.Error()); return }
-	api := ikuaiAPI(c); if api == nil { return }
-	if err := api.Objects().UpdateObjectsPortObjects(ctx, req); err != nil { resp.InternalError(c, err.Error()); return }
-	resp.Success(c, nil)
+	if err := c.BindAndValidate(&req); err != nil {
+		return
+	}
+	rawCall(ctx, c, "PUT", "/objects/port-objects", nil, req)
 }
 func DeletePortObjects(ctx context.Context, c *app.RequestContext) {
-	id, err := strconv.ParseInt(string(c.Param("id")), 10, 64)
-	if err != nil { resp.BadRequest(c, "invalid id"); return }
-	api := ikuaiAPI(c); if api == nil { return }
-	if err := api.Objects().DeleteObjectsPortObjects(ctx, id); err != nil { resp.InternalError(c, err.Error()); return }
-	resp.Success(c, nil)
+	id := strings.TrimSpace(string(c.Param("id")))
+	if id == "" {
+		resp.BadRequest(c, "invalid id")
+		return
+	}
+	rawCall(ctx, c, "DELETE", "/objects/port-objects/"+id, nil, nil)
 }
 
-// Protocol objects
 func ListProtocolObjects(ctx context.Context, c *app.RequestContext) {
-	api := ikuaiAPI(c); if api == nil { return }
-	data, err := api.Objects().ListObjectsProtoObjects(ctx, nil)
-	if err != nil { resp.InternalError(c, err.Error()); return }
-	resp.Success(c, data)
+	rawCall(ctx, c, "GET", "/objects/proto-objects", queryParamsMap(c), nil)
 }
 func AddProtocolObjects(ctx context.Context, c *app.RequestContext) {
 	var req map[string]any
-	if err := c.BindAndValidate(&req); err != nil { resp.BadRequest(c, err.Error()); return }
-	api := ikuaiAPI(c); if api == nil { return }
-	id, err := api.Objects().CreateObjectsProtoObjects(ctx, req)
-	if err != nil { resp.InternalError(c, err.Error()); return }
-	resp.Success(c, map[string]int64{"id": id})
+	if err := c.BindAndValidate(&req); err != nil {
+		return
+	}
+	rawCall(ctx, c, "POST", "/objects/proto-objects", nil, req)
 }
 func EditProtocolObjects(ctx context.Context, c *app.RequestContext) {
 	var req map[string]any
-	if err := c.BindAndValidate(&req); err != nil { resp.BadRequest(c, err.Error()); return }
-	api := ikuaiAPI(c); if api == nil { return }
-	if err := api.Objects().UpdateObjectsProtoObjects(ctx, req); err != nil { resp.InternalError(c, err.Error()); return }
-	resp.Success(c, nil)
+	if err := c.BindAndValidate(&req); err != nil {
+		return
+	}
+	rawCall(ctx, c, "PUT", "/objects/proto-objects", nil, req)
 }
 func DeleteProtocolObjects(ctx context.Context, c *app.RequestContext) {
-	id, err := strconv.ParseInt(string(c.Param("id")), 10, 64)
-	if err != nil { resp.BadRequest(c, "invalid id"); return }
-	api := ikuaiAPI(c); if api == nil { return }
-	if err := api.Objects().DeleteObjectsProtoObjects(ctx, id); err != nil { resp.InternalError(c, err.Error()); return }
-	resp.Success(c, nil)
+	id := strings.TrimSpace(string(c.Param("id")))
+	if id == "" {
+		resp.BadRequest(c, "invalid id")
+		return
+	}
+	rawCall(ctx, c, "DELETE", "/objects/proto-objects/"+id, nil, nil)
 }
 
-// Time objects
 func ListTimeObjects(ctx context.Context, c *app.RequestContext) {
-	api := ikuaiAPI(c); if api == nil { return }
-	data, err := api.Objects().ListObjectsTimeObjects(ctx, nil)
-	if err != nil { resp.InternalError(c, err.Error()); return }
-	resp.Success(c, data)
+	rawCall(ctx, c, "GET", "/objects/time-objects", queryParamsMap(c), nil)
 }
 func AddTimeObjects(ctx context.Context, c *app.RequestContext) {
 	var req map[string]any
-	if err := c.BindAndValidate(&req); err != nil { resp.BadRequest(c, err.Error()); return }
-	api := ikuaiAPI(c); if api == nil { return }
-	id, err := api.Objects().CreateObjectsTimeObjects(ctx, req)
-	if err != nil { resp.InternalError(c, err.Error()); return }
-	resp.Success(c, map[string]int64{"id": id})
+	if err := c.BindAndValidate(&req); err != nil {
+		return
+	}
+	rawCall(ctx, c, "POST", "/objects/time-objects", nil, req)
 }
 func EditTimeObjects(ctx context.Context, c *app.RequestContext) {
 	var req map[string]any
-	if err := c.BindAndValidate(&req); err != nil { resp.BadRequest(c, err.Error()); return }
-	api := ikuaiAPI(c); if api == nil { return }
-	if err := api.Objects().UpdateObjectsTimeObjects(ctx, req); err != nil { resp.InternalError(c, err.Error()); return }
-	resp.Success(c, nil)
+	if err := c.BindAndValidate(&req); err != nil {
+		return
+	}
+	rawCall(ctx, c, "PUT", "/objects/time-objects", nil, req)
 }
 func DeleteTimeObjects(ctx context.Context, c *app.RequestContext) {
-	id, err := strconv.ParseInt(string(c.Param("id")), 10, 64)
-	if err != nil { resp.BadRequest(c, "invalid id"); return }
-	api := ikuaiAPI(c); if api == nil { return }
-	if err := api.Objects().DeleteObjectsTimeObjects(ctx, id); err != nil { resp.InternalError(c, err.Error()); return }
-	resp.Success(c, nil)
+	id := strings.TrimSpace(string(c.Param("id")))
+	if id == "" {
+		resp.BadRequest(c, "invalid id")
+		return
+	}
+	rawCall(ctx, c, "DELETE", "/objects/time-objects/"+id, nil, nil)
+}
+
+func objectRefsV4Path(objType string) string {
+	switch strings.ToLower(strings.TrimSpace(objType)) {
+	case "ip", "ip-objects":
+		return "/objects/ip-objects/refs"
+	case "mac", "mac-objects":
+		return "/objects/mac-objects/refs"
+	case "port", "port-objects":
+		return "/objects/port-objects/refs"
+	case "domain", "domain-objects":
+		return "/objects/domain-objects/refs"
+	case "ip6", "ipv6", "ip6-objects":
+		return "/objects/ip6-objects/refs"
+	case "proto", "protocol", "proto-objects":
+		return "/objects/proto-objects/refs"
+	case "time", "time-objects":
+		return "/objects/time-objects/refs"
+	default:
+		return ""
+	}
+}
+
+// GetObjectRefs queries iKuai v4 reverse reference graph for an object group type.
+func GetObjectRefs(ctx context.Context, c *app.RequestContext) {
+	target := objectRefsV4Path(string(c.Param("type")))
+	if target == "" {
+		resp.BadRequest(c, "unsupported object type")
+		return
+	}
+	rawCall(ctx, c, "GET", target, queryParamsMap(c), nil)
 }

@@ -320,6 +320,8 @@ func registerAllRoutes(h *server.Hertz) {
 	chat.GET("/chats", apihandler.ListChatSessions)
 	chat.GET("/chats/:id", apihandler.GetChatMessages)
 	chat.POST("/chat", apihandler.ChatStream)
+	chat.GET("/actions", apihandler.ListAgentActions)
+	chat.POST("/actions/:id/confirm", apihandler.ConfirmAgentAction)
 
 	// ── Portal branding & announcements ──
 	portal := h.Group("/api/v1/portal")
@@ -467,6 +469,22 @@ func registerAllRoutes(h *server.Hertz) {
 	fw.POST("/mac-rules", apihandler.AddMacRules)
 	fw.PUT("/mac-rules", apihandler.EditMacRules)
 	fw.DELETE("/mac-rules/:id", apihandler.DeleteMacRules)
+	for _, pair := range []struct {
+		path             string
+		l, a, e, p, d    app.HandlerFunc
+	}{
+		{"url-black-rules", apihandler.ListURLBlackRules, apihandler.AddURLBlackRules, apihandler.EditURLBlackRules, apihandler.PatchURLBlackRules, apihandler.DeleteURLBlackRules},
+		{"url-keywords-rules", apihandler.ListURLKeywordsRules, apihandler.AddURLKeywordsRules, apihandler.EditURLKeywordsRules, apihandler.PatchURLKeywordsRules, apihandler.DeleteURLKeywordsRules},
+		{"url-redirect-rules", apihandler.ListURLRedirectRules, apihandler.AddURLRedirectRules, apihandler.EditURLRedirectRules, apihandler.PatchURLRedirectRules, apihandler.DeleteURLRedirectRules},
+		{"url-replace-rules", apihandler.ListURLReplaceRules, apihandler.AddURLReplaceRules, apihandler.EditURLReplaceRules, apihandler.PatchURLReplaceRules, apihandler.DeleteURLReplaceRules},
+	} {
+		ug := v1.Group("/security/" + pair.path)
+		ug.GET("", pair.l)
+		ug.POST("", pair.a)
+		ug.PUT("", pair.e)
+		ug.PATCH("", pair.p)
+		ug.DELETE("/:id", pair.d)
+	}
 
 	// Sync
 	syncGrp := v1.Group("/sync")
@@ -516,12 +534,14 @@ func registerAllRoutes(h *server.Hertz) {
 	vlan.POST("", apihandler.AddVLAN)
 	vlan.PUT("", apihandler.EditVLAN)
 
-	// Objects
+	// Objects (all 7 object groups + reverse reference graph)
+	v1.GET("/objects-refs/:type", apihandler.GetObjectRefs)
 	obj := v1.Group("/objects")
 	for _, pair := range []struct {
 		path string
 		l, a, e, d app.HandlerFunc
 	}{
+		{"ip6", apihandler.ListIP6Objects, apihandler.AddIP6Objects, apihandler.EditIP6Objects, apihandler.DeleteIP6Objects},
 		{"mac", apihandler.ListMacObjects, apihandler.AddMacObjects, apihandler.EditMacObjects, apihandler.DeleteMacObjects},
 		{"domain", apihandler.ListDomainObjects, apihandler.AddDomainObjects, apihandler.EditDomainObjects, apihandler.DeleteDomainObjects},
 		{"port", apihandler.ListPortObjects, apihandler.AddPortObjects, apihandler.EditPortObjects, apihandler.DeletePortObjects},
