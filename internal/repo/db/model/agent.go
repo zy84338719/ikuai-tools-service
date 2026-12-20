@@ -88,12 +88,13 @@ func (TelemetrySample) TableName() string { return "telemetry_samples" }
 
 // LLMConfig stores the OpenAI-compatible AI Assistant settings (encrypted key).
 type LLMConfig struct {
-	ID        uint      `gorm:"primaryKey" json:"id"`
-	BaseURL   string    `gorm:"size:255" json:"base_url"`
-	Model     string    `gorm:"size:128" json:"model"`
-	APIKeyEnc string    `gorm:"size:512" json:"-"`
-	APIKeyMask string   `gorm:"size:64" json:"api_key_mask"`
-	UpdatedAt time.Time `json:"updated_at"`
+	ID             uint      `gorm:"primaryKey" json:"id"`
+	BaseURL        string    `gorm:"size:255" json:"base_url"`
+	Model          string    `gorm:"size:128" json:"model"`
+	FallbackModels string    `gorm:"size:512" json:"fallback_models"`
+	APIKeyEnc      string    `gorm:"size:512" json:"-"`
+	APIKeyMask     string    `gorm:"size:64" json:"api_key_mask"`
+	UpdatedAt      time.Time `json:"updated_at"`
 }
 
 func (LLMConfig) TableName() string { return "llm_configs" }

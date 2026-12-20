@@ -1,8 +1,6 @@
 package handler
 
 import (
-	"bufio"
-	"bytes"
 	"context"
 	"encoding/csv"
 	"encoding/json"
@@ -18,8 +16,13 @@ import (
 
 	"github.com/cloudwego/hertz/pkg/app"
 	"github.com/google/uuid"
+	"github.com/oagentkit/guardx/fence"
+	"github.com/oagentkit/guardx/invoke"
+	"github.com/oagentkit/guardx/toolfail"
+	"github.com/oagentkit/promptx/sysprompt"
 	"github.com/oekit/logx"
 	"github.com/zy84338719/ikuai-api/service"
+	"github.com/zy84338719/ikuai-tools-service/internal/agentcore"
 	"github.com/zy84338719/ikuai-tools-service/internal/ikuai"
 	"github.com/zy84338719/ikuai-tools-service/internal/pkg/resp"
 	"github.com/zy84338719/ikuai-tools-service/internal/repo/db"
@@ -514,18 +517,20 @@ func GetLLMConfig(ctx context.Context, c *app.RequestContext) {
 		_ = gdb.WithContext(ctx).First(&cfg).Error
 	}
 	resp.Success(c, map[string]any{
-		"configured": cfg.BaseURL != "" && cfg.APIKeyEnc != "",
-		"base_url":   cfg.BaseURL,
-		"model":      cfg.Model,
-		"api_key":    cfg.APIKeyMask,
+		"configured":      cfg.BaseURL != "" && cfg.APIKeyEnc != "",
+		"base_url":        cfg.BaseURL,
+		"model":           cfg.Model,
+		"fallback_models": cfg.FallbackModels,
+		"api_key":         cfg.APIKeyMask,
 	})
 }
 
 func UpdateLLMConfig(ctx context.Context, c *app.RequestContext) {
 	var req struct {
-		BaseURL string `json:"base_url"`
-		Model   string `json:"model"`
-		APIKey  string `json:"api_key"`
+		BaseURL        string `json:"base_url"`
+		Model          string `json:"model"`
+		FallbackModels string `json:"fallback_models"`
+		APIKey         string `json:"api_key"`
 	}
 	if err := c.BindAndValidate(&req); err != nil {
 		resp.BadRequest(c, err.Error())
@@ -538,7 +543,11 @@ func UpdateLLMConfig(ctx context.Context, c *app.RequestContext) {
 	}
 	var cfg model.LLMConfig
 	if err := gdb.WithContext(ctx).First(&cfg).Error; err != nil {
-		cfg = model.LLMConfig{BaseURL: strings.TrimSpace(req.BaseURL), Model: strings.TrimSpace(req.Model)}
+		cfg = model.LLMConfig{
+			BaseURL:        strings.TrimSpace(req.BaseURL),
+			Model:          strings.TrimSpace(req.Model),
+			FallbackModels: strings.TrimSpace(req.FallbackModels),
+		}
 		if req.APIKey != "" && !strings.Contains(req.APIKey, "****") {
 			if err := cfg.SetAPIKey(strings.TrimSpace(req.APIKey)); err != nil {
 				resp.InternalError(c, err.Error())
@@ -554,6 +563,7 @@ func UpdateLLMConfig(ctx context.Context, c *app.RequestContext) {
 		if req.Model != "" {
 			cfg.Model = strings.TrimSpace(req.Model)
 		}
+		cfg.FallbackModels = strings.TrimSpace(req.FallbackModels)
 		if req.APIKey != "" && !strings.Contains(req.APIKey, "****") {
 			if err := cfg.SetAPIKey(strings.TrimSpace(req.APIKey)); err != nil {
 				resp.InternalError(c, err.Error())
@@ -566,10 +576,11 @@ func UpdateLLMConfig(ctx context.Context, c *app.RequestContext) {
 		}
 	}
 	resp.Success(c, map[string]any{
-		"configured": cfg.BaseURL != "" && cfg.APIKeyEnc != "",
-		"base_url":   cfg.BaseURL,
-		"model":      cfg.Model,
-		"api_key":    cfg.APIKeyMask,
+		"configured":      cfg.BaseURL != "" && cfg.APIKeyEnc != "",
+		"base_url":        cfg.BaseURL,
+		"model":           cfg.Model,
+		"fallback_models": cfg.FallbackModels,
+		"api_key":         cfg.APIKeyMask,
 	})
 }
 
@@ -636,8 +647,19 @@ func GetChatMessages(ctx context.Context, c *app.RequestContext) {
 	resp.Success(c, msgs)
 }
 
-// ChatStream streams an OpenAI-compatible chat response via SSE, enriching the
-// system prompt with the active router's live telemetry overview.
+func syspromptBlocksToStrings(blocks []sysprompt.Block) []string {
+	out := make([]string, 0, len(blocks))
+	for _, b := range blocks {
+		if strings.TrimSpace(b.Content) != "" {
+			out = append(out, b.Content)
+		}
+	}
+	return out
+}
+
+// ChatStream streams an OpenAI-compatible multi-turn tool-calling chat response
+// via SSE using oagentkit/promptx/sysprompt + guardx/fence + guardx/invoke.Chain +
+// guardx/toolfail + runtime/pacer + goagent-runtime/chat multi-model fallback.
 func ChatStream(ctx context.Context, c *app.RequestContext) {
 	var req struct {
 		SessionID string `json:"session_id"`
@@ -660,16 +682,14 @@ func ChatStream(ctx context.Context, c *app.RequestContext) {
 		routerName = routerIDFromCtx(c)
 	}
 
-	// Build router context summary from live telemetry / overview.
+	// Build cache-friendly system prompt with injectband + fence protection.
 	routerCtx := "当前无路由器实时数据"
 	if m := ikuai.GetRegistry().Get(routerName); m != nil {
 		if raw, err := buildOverviewPayload(ctx, m); err == nil {
 			routerCtx = string(raw)
-			if len(routerCtx) > 6000 {
-				routerCtx = routerCtx[:6000]
-			}
 		}
 	}
+	assembledPrompt := agentcore.BuildRouterSystemPrompt(routerName, routerCtx, time.Now())
 
 	sid := req.SessionID
 	if sid == "" {
@@ -694,15 +714,7 @@ func ChatStream(ctx context.Context, c *app.RequestContext) {
 		}
 	}
 
-	oaiMsgs := []map[string]any{
-		{
-			"role": "system",
-			"content": "你是爱快路由器（iKuai v4）网络排障与运维 AI 助手。\n" +
-				"你可以调用只读工具实时查询在线终端、端口映射、Docker 容器、WOL 设备与路由体检结果；\n" +
-				"对于封禁/解封终端、踢下线、远程唤醒、新增端口映射、重拨 WAN 等写操作，请调用对应的提议工具生成确认卡片，由用户点击确认后再执行。\n" +
-				"请用简洁、准确的中文回答。\n当前路由器状态摘要 JSON：\n" + routerCtx,
-		},
-	}
+	oaiMsgs := make([]map[string]any, 0, len(history))
 	for _, hm := range history {
 		oaiMsgs = append(oaiMsgs, map[string]any{"role": hm.Role, "content": hm.Content})
 	}
@@ -712,179 +724,66 @@ func ChatStream(ctx context.Context, c *app.RequestContext) {
 	_, _ = fmt.Fprintf(c, "event: meta\ndata: {\"session_id\":%q}\n\n", sid)
 	c.Flush()
 
-	cli := &http.Client{Timeout: 120 * time.Second}
-	u := strings.TrimRight(cfg.BaseURL, "/") + "/chat/completions"
+	llmModel := agentcore.NewOpenAIChatModel(cfg.BaseURL, apiKey, cfg.Model, cfg.FallbackModels)
+	chain := getAgentToolChain()
 	var fullReply strings.Builder
 
-	// Multi-turn OpenAI tool-calling loop (up to 4 rounds).
+	// Multi-turn ReAct tool-calling loop (up to 4 rounds).
 	for round := 0; round < 4; round++ {
-		reqBody, _ := json.Marshal(map[string]any{
-			"model":    cfg.Model,
-			"stream":   true,
-			"messages": oaiMsgs,
-			"tools":    aiToolDefinitions(),
+		turnRes, err := llmModel.StreamTurn(ctx, agentcore.StreamTurnRequest{
+			SystemBlocks: syspromptBlocksToStrings(assembledPrompt.System),
+			Messages:     oaiMsgs,
+			Tools:        aiToolDefinitions(),
+			OnDelta: func(delta string) {
+				b, _ := json.Marshal(map[string]string{"delta": delta})
+				_, _ = fmt.Fprintf(c, "event: delta\ndata: %s\n\n", b)
+				c.Flush()
+			},
 		})
-		upReq, _ := http.NewRequestWithContext(ctx, "POST", u, bytes.NewReader(reqBody))
-		upReq.Header.Set("Content-Type", "application/json")
-		if apiKey != "" {
-			upReq.Header.Set("Authorization", "Bearer "+apiKey)
-		}
-
-		upResp, err := cli.Do(upReq)
 		if err != nil {
 			b, _ := json.Marshal(map[string]string{"error": err.Error()})
 			_, _ = fmt.Fprintf(c, "event: error\ndata: %s\n\n", b)
 			c.Flush()
 			return
 		}
-
-		if upResp.StatusCode >= 400 {
-			body, _ := io.ReadAll(io.LimitReader(upResp.Body, 4096))
-			_ = upResp.Body.Close()
-			// Fallback gracefully if an older OpenAI-compatible proxy rejects `tools`.
-			if round == 0 && strings.Contains(strings.ToLower(string(body)), "tool") {
-				fallbackBody, _ := json.Marshal(map[string]any{
-					"model":    cfg.Model,
-					"stream":   true,
-					"messages": oaiMsgs,
-				})
-				fbReq, _ := http.NewRequestWithContext(ctx, "POST", u, bytes.NewReader(fallbackBody))
-				fbReq.Header.Set("Content-Type", "application/json")
-				if apiKey != "" {
-					fbReq.Header.Set("Authorization", "Bearer "+apiKey)
-				}
-				upResp, err = cli.Do(fbReq)
-				if err != nil || upResp.StatusCode >= 400 {
-					msg := "LLM request failed"
-					if err != nil {
-						msg = err.Error()
-					} else {
-						fbBody, _ := io.ReadAll(io.LimitReader(upResp.Body, 4096))
-						_ = upResp.Body.Close()
-						msg = fmt.Sprintf("LLM HTTP %d: %s", upResp.StatusCode, string(fbBody))
-					}
-					b, _ := json.Marshal(map[string]string{"error": msg})
-					_, _ = fmt.Fprintf(c, "event: error\ndata: %s\n\n", b)
-					c.Flush()
-					return
-				}
-			} else {
-				b, _ := json.Marshal(map[string]string{"error": fmt.Sprintf("LLM HTTP %d: %s", upResp.StatusCode, string(body))})
-				_, _ = fmt.Fprintf(c, "event: error\ndata: %s\n\n", b)
-				c.Flush()
-				return
-			}
+		if len(turnRes.FallbackHops) > 0 {
+			mb, _ := json.Marshal(map[string]any{"model": turnRes.ModelUsed, "fallback_hops": turnRes.FallbackHops})
+			_, _ = fmt.Fprintf(c, "event: model_info\ndata: %s\n\n", mb)
+			c.Flush()
 		}
-
-		var roundText strings.Builder
-		type toolAcc struct {
-			ID   string
-			Name string
-			Args strings.Builder
+		if turnRes.Text != "" {
+			fullReply.WriteString(turnRes.Text)
 		}
-		toolMap := map[int]*toolAcc{}
-		var toolOrder []int
-
-		scanner := bufio.NewScanner(upResp.Body)
-		scanner.Buffer(make([]byte, 0, 64*1024), 512*1024)
-		for scanner.Scan() {
-			line := strings.TrimSpace(scanner.Text())
-			if !strings.HasPrefix(line, "data:") {
-				continue
-			}
-			data := strings.TrimSpace(strings.TrimPrefix(line, "data:"))
-			if data == "[DONE]" {
-				break
-			}
-			var chunk struct {
-				Choices []struct {
-					Delta struct {
-						Content   string `json:"content"`
-						ToolCalls []struct {
-							Index    int    `json:"index"`
-							ID       string `json:"id"`
-							Function struct {
-								Name      string `json:"name"`
-								Arguments string `json:"arguments"`
-							} `json:"function"`
-						} `json:"tool_calls"`
-					} `json:"delta"`
-				} `json:"choices"`
-			}
-			if err := json.Unmarshal([]byte(data), &chunk); err == nil && len(chunk.Choices) > 0 {
-				d := chunk.Choices[0].Delta
-				if d.Content != "" {
-					roundText.WriteString(d.Content)
-					fullReply.WriteString(d.Content)
-					b, _ := json.Marshal(map[string]string{"delta": d.Content})
-					_, _ = fmt.Fprintf(c, "event: delta\ndata: %s\n\n", b)
-					c.Flush()
-				}
-				for _, tc := range d.ToolCalls {
-					acc, exists := toolMap[tc.Index]
-					if !exists {
-						acc = &toolAcc{}
-						toolMap[tc.Index] = acc
-						toolOrder = append(toolOrder, tc.Index)
-					}
-					if tc.ID != "" {
-						acc.ID = tc.ID
-					}
-					if tc.Function.Name != "" {
-						acc.Name += tc.Function.Name
-					}
-					if tc.Function.Arguments != "" {
-						acc.Args.WriteString(tc.Function.Arguments)
-					}
-				}
-			}
-		}
-		_ = upResp.Body.Close()
-
-		if len(toolOrder) == 0 {
+		if len(turnRes.ToolCalls) == 0 {
 			break
 		}
 
-		// Append assistant tool_calls turn to conversation context.
-		tcPayload := make([]map[string]any, 0, len(toolOrder))
-		assistantToolCalls := make([]map[string]any, 0, len(toolOrder))
-		for _, idx := range toolOrder {
-			acc := toolMap[idx]
-			if acc.ID == "" {
-				acc.ID = "call_" + uuid.NewString()[:8]
-			}
+		assistantToolCalls := make([]map[string]any, 0, len(turnRes.ToolCalls))
+		for _, tc := range turnRes.ToolCalls {
 			assistantToolCalls = append(assistantToolCalls, map[string]any{
-				"id":   acc.ID,
+				"id":   tc.ID,
 				"type": "function",
 				"function": map[string]any{
-					"name":      acc.Name,
-					"arguments": acc.Args.String(),
+					"name":      tc.Name,
+					"arguments": tc.Args,
 				},
 			})
 		}
-		astMsg := map[string]any{
+		oaiMsgs = append(oaiMsgs, map[string]any{
 			"role":       "assistant",
-			"content":    roundText.String(),
+			"content":    turnRes.Text,
 			"tool_calls": assistantToolCalls,
-		}
-		oaiMsgs = append(oaiMsgs, astMsg)
+		})
 
-		for _, idx := range toolOrder {
-			acc := toolMap[idx]
-			argsStr := acc.Args.String()
-			tcPayload = append(tcPayload, map[string]any{
-				"id":     acc.ID,
-				"name":   acc.Name,
-				"status": "running",
-			})
-			if isWriteAITool(acc.Name) {
-				act, propErr := proposeWriteTool(sid, routerName, acc.Name, argsStr)
+		for _, tc := range turnRes.ToolCalls {
+			if isWriteAITool(tc.Name) {
+				act, propErr := proposeWriteTool(ctx, sid, routerName, tc.Name, tc.Args)
 				if propErr != nil {
 					resText := "工具参数校验失败: " + propErr.Error()
-					rb, _ := json.Marshal(map[string]any{"id": acc.ID, "name": acc.Name, "ok": false, "summary": resText})
+					rb, _ := json.Marshal(map[string]any{"id": tc.ID, "name": tc.Name, "ok": false, "failure_class": "invalid_argument", "summary": resText})
 					_, _ = fmt.Fprintf(c, "event: tool_result\ndata: %s\n\n", rb)
 					c.Flush()
-					oaiMsgs = append(oaiMsgs, map[string]any{"role": "tool", "tool_call_id": acc.ID, "content": resText})
+					oaiMsgs = append(oaiMsgs, map[string]any{"role": "tool", "tool_call_id": tc.ID, "content": resText})
 					continue
 				}
 				ab, _ := json.Marshal(act)
@@ -892,31 +791,52 @@ func ChatStream(ctx context.Context, c *app.RequestContext) {
 				c.Flush()
 				oaiMsgs = append(oaiMsgs, map[string]any{
 					"role":         "tool",
-					"tool_call_id": acc.ID,
-					"content":      fmt.Sprintf("已生成待用户确认的操作卡片（%s: %s），尚未执行。请提醒用户核对并点击卡片上的「确认执行」按钮。", act.ID, act.Title),
+					"tool_call_id": tc.ID,
+					"content":      fmt.Sprintf("已生成持久化待用户确认卡片（%s: %s，幂等键 %s），尚未执行。请提醒用户核对并点击卡片上的「确认执行」按钮。", act.ID, act.Title, act.IdempotencyKey),
 				})
 				continue
 			}
 
-			// Read-only tool auto-execution.
-			tb, _ := json.Marshal(map[string]any{"id": acc.ID, "name": acc.Name, "status": "running"})
+			// Read-only tool execution through non-bypassable oagentkit/guardx/invoke.Chain!
+			tb, _ := json.Marshal(map[string]any{"id": tc.ID, "name": tc.Name, "risk_level": "read", "status": "running"})
 			_, _ = fmt.Fprintf(c, "event: tool_call\ndata: %s\n\n", tb)
 			c.Flush()
 
 			toolCtx, cancel := context.WithTimeout(ctx, 12*time.Second)
-			out, execErr := executeReadTool(toolCtx, routerName, acc.Name, argsStr)
+			toolCtx = agentcore.WithExecMeta(toolCtx, &agentcore.ExecutionContext{
+				CallID:    tc.ID,
+				SessionID: sid,
+				RouterID:  routerName,
+				Caller:    "llm_react",
+			})
+			callStart := time.Now()
+			res, _, execErr := chain.Do(toolCtx, invoke.Call{Server: routerName, Name: tc.Name, Args: tc.Args})
 			cancel()
+			durMs := time.Since(callStart).Milliseconds()
+
+			outText := res.Text
+			failClass := ""
+			retryable := false
+			summary := fmt.Sprintf("已完成 (%dms, %dB)", durMs, len(outText))
 			if execErr != nil {
-				out = "执行失败: " + execErr.Error()
-			}
-			summary := "已完成"
-			if execErr != nil {
+				failClass = string(toolfail.Classify(execErr))
+				retryable = toolfail.Retryable(execErr)
+				outText = fmt.Sprintf("执行失败 [%s]: %s", failClass, execErr.Error())
 				summary = execErr.Error()
 			}
-			rb, _ := json.Marshal(map[string]any{"id": acc.ID, "name": acc.Name, "ok": execErr == nil, "summary": summary})
+			rb, _ := json.Marshal(map[string]any{
+				"id":                     tc.ID,
+				"name":                   tc.Name,
+				"ok":                     execErr == nil,
+				"duration_ms":            durMs,
+				"failure_class":          failClass,
+				"retryable":              retryable,
+				"neutralized_injections": agentcore.ExecMetaFrom(toolCtx).NeutralizedInjections,
+				"summary":                summary,
+			})
 			_, _ = fmt.Fprintf(c, "event: tool_result\ndata: %s\n\n", rb)
 			c.Flush()
-			oaiMsgs = append(oaiMsgs, map[string]any{"role": "tool", "tool_call_id": acc.ID, "content": out})
+			oaiMsgs = append(oaiMsgs, map[string]any{"role": "tool", "tool_call_id": tc.ID, "content": outText})
 		}
 	}
 
@@ -931,6 +851,227 @@ func ChatStream(ctx context.Context, c *app.RequestContext) {
 	_, _ = fmt.Fprintf(c, "event: done\ndata: {}\n\n")
 	c.Flush()
 }
+
+// RunAgentWorkflow executes a deterministic Go-orchestrated diagnostic SOP
+// ("编排是代码，LLM 只做单环节"), checkpoints every step to SQLite AIWorkflowRun,
+// streams step progress + LLM root-cause synthesis + write-action confirmation cards.
+func RunAgentWorkflow(ctx context.Context, c *app.RequestContext) {
+	wfID := strings.TrimSpace(string(c.Param("id")))
+	wf, ok := agentcore.FindWorkflow(wfID)
+	if !ok {
+		resp.NotFound(c, "workflow not found")
+		return
+	}
+	var req struct {
+		SessionID string `json:"session_id"`
+		RouterID  string `json:"router_id"`
+		Target    string `json:"target"`
+	}
+	_ = c.BindAndValidate(&req)
+
+	gdb := db.GetDB()
+	var cfg model.LLMConfig
+	if gdb == nil || gdb.WithContext(ctx).First(&cfg).Error != nil || cfg.BaseURL == "" {
+		resp.BadRequest(c, "尚未配置 AI 模型，请前往设置填写兼容 OpenAI 协议的地址与密钥")
+		return
+	}
+	apiKey, _ := cfg.PlainAPIKey()
+	routerName := req.RouterID
+	if routerName == "" {
+		routerName = routerIDFromCtx(c)
+	}
+
+	sid := req.SessionID
+	if sid == "" {
+		sid = "chat_" + uuid.NewString()[:12]
+		if gdb != nil {
+			_ = gdb.WithContext(ctx).Create(&model.ChatSession{ID: sid, RouterName: routerName, Title: "SOP: " + wf.Title}).Error
+		}
+	}
+
+	c.SetContentType("text/event-stream; charset=utf-8")
+	c.Response.Header.Set("Cache-Control", "no-cache")
+	_, _ = fmt.Fprintf(c, "event: meta\ndata: {\"session_id\":%q,\"workflow_id\":%q,\"workflow_title\":%q}\n\n", sid, wf.ID, wf.Title)
+	c.Flush()
+
+	chain := getAgentToolChain()
+	runID, evidencePrompt, err := agentcore.RunWorkflow(ctx, *wf, routerName, sid, req.Target, chain, probeWorkflowExtra, func(ev agentcore.WorkflowStepEvent) {
+		b, _ := json.Marshal(ev)
+		_, _ = fmt.Fprintf(c, "event: workflow_step\ndata: %s\n\n", b)
+		c.Flush()
+	})
+	if err != nil {
+		b, _ := json.Marshal(map[string]string{"error": err.Error()})
+		_, _ = fmt.Fprintf(c, "event: error\ndata: %s\n\n", b)
+		c.Flush()
+		return
+	}
+	rb, _ := json.Marshal(map[string]any{"run_id": runID, "workflow_id": wf.ID, "status": "collected"})
+	_, _ = fmt.Fprintf(c, "event: workflow_done\ndata: %s\n\n", rb)
+	c.Flush()
+
+	// Hand deterministic fenced evidence to LLM for synthesis + optional write-action proposals.
+	routerCtx := "SOP evidence ready"
+	if m := ikuai.GetRegistry().Get(routerName); m != nil {
+		if raw, ovErr := buildOverviewPayload(ctx, m); ovErr == nil {
+			routerCtx = string(raw)
+		}
+	}
+	assembledPrompt := agentcore.BuildRouterSystemPrompt(routerName, routerCtx, time.Now())
+	llmModel := agentcore.NewOpenAIChatModel(cfg.BaseURL, apiKey, cfg.Model, cfg.FallbackModels)
+	oaiMsgs := []map[string]any{
+		{"role": "user", "content": evidencePrompt},
+	}
+	var fullReply strings.Builder
+	for round := 0; round < 3; round++ {
+		turnRes, turnErr := llmModel.StreamTurn(ctx, agentcore.StreamTurnRequest{
+			SystemBlocks: syspromptBlocksToStrings(assembledPrompt.System),
+			Messages:     oaiMsgs,
+			Tools:        aiToolDefinitions(),
+			OnDelta: func(delta string) {
+				dbBytes, _ := json.Marshal(map[string]string{"delta": delta})
+				_, _ = fmt.Fprintf(c, "event: delta\ndata: %s\n\n", dbBytes)
+				c.Flush()
+			},
+		})
+		if turnErr != nil {
+			eb, _ := json.Marshal(map[string]string{"error": turnErr.Error()})
+			_, _ = fmt.Fprintf(c, "event: error\ndata: %s\n\n", eb)
+			c.Flush()
+			return
+		}
+		if turnRes.Text != "" {
+			fullReply.WriteString(turnRes.Text)
+		}
+		if len(turnRes.ToolCalls) == 0 {
+			break
+		}
+		assistantToolCalls := make([]map[string]any, 0, len(turnRes.ToolCalls))
+		for _, tc := range turnRes.ToolCalls {
+			assistantToolCalls = append(assistantToolCalls, map[string]any{
+				"id": tc.ID, "type": "function",
+				"function": map[string]any{"name": tc.Name, "arguments": tc.Args},
+			})
+		}
+		oaiMsgs = append(oaiMsgs, map[string]any{"role": "assistant", "content": turnRes.Text, "tool_calls": assistantToolCalls})
+		for _, tc := range turnRes.ToolCalls {
+			if isWriteAITool(tc.Name) {
+				act, propErr := proposeWriteTool(ctx, sid, routerName, tc.Name, tc.Args)
+				if propErr != nil {
+					oaiMsgs = append(oaiMsgs, map[string]any{"role": "tool", "tool_call_id": tc.ID, "content": "参数校验失败: " + propErr.Error()})
+					continue
+				}
+				ab, _ := json.Marshal(act)
+				_, _ = fmt.Fprintf(c, "event: action\ndata: %s\n\n", ab)
+				c.Flush()
+				oaiMsgs = append(oaiMsgs, map[string]any{
+					"role": "tool", "tool_call_id": tc.ID,
+					"content": fmt.Sprintf("已生成待确认卡片 %s (%s)，请提示用户点击确认。", act.ID, act.Title),
+				})
+				continue
+			}
+			toolCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+			toolCtx = agentcore.WithExecMeta(toolCtx, &agentcore.ExecutionContext{
+				CallID: tc.ID, SessionID: sid, RouterID: routerName, Caller: "sop_workflow",
+			})
+			res, _, execErr := chain.Do(toolCtx, invoke.Call{Server: routerName, Name: tc.Name, Args: tc.Args})
+			cancel()
+			if execErr != nil {
+				oaiMsgs = append(oaiMsgs, map[string]any{"role": "tool", "tool_call_id": tc.ID, "content": execErr.Error()})
+			} else {
+				oaiMsgs = append(oaiMsgs, map[string]any{"role": "tool", "tool_call_id": tc.ID, "content": res.Text})
+			}
+		}
+	}
+
+	if gdb != nil && fullReply.Len() > 0 {
+		_ = gdb.WithContext(ctx).Create(&model.ChatMessage{SessionID: sid, Role: "assistant", Content: fullReply.String()}).Error
+		_ = gdb.WithContext(ctx).Model(&model.ChatSession{}).Where("id = ?", sid).Update("updated_at", time.Now()).Error
+		_ = gdb.WithContext(ctx).Model(&model.AIWorkflowRun{}).Where("run_id = ?", runID).Updates(map[string]any{
+			"status":     "completed",
+			"summary_md": fullReply.String(),
+		}).Error
+	}
+	_, _ = fmt.Fprintf(c, "event: done\ndata: {}\n\n")
+	c.Flush()
+}
+
+// probeWorkflowExtra runs deterministic domain-specific probes used by the client
+// troubleshooting and port-security audit SOPs.
+func probeWorkflowExtra(ctx context.Context, routerID, probeName, target string) (string, error) {
+	m := ikuai.GetRegistry().Get(routerID)
+	if m == nil {
+		return "router offline or not found", fmt.Errorf("router %q not found", routerID)
+	}
+	target = strings.ToLower(strings.TrimSpace(target))
+	pullJSON := func(path string, q map[string]string) any {
+		raw, err := m.RawCall(ctx, "GET", path, q, nil, false)
+		if err != nil {
+			return map[string]any{"error": err.Error()}
+		}
+		return parseJSONAny(string(raw))
+	}
+
+	switch probeName {
+	case "probe_client":
+		online := pullJSON("/monitoring/clients-online", map[string]string{"limit": "200"})
+		offline := pullJSON("/monitoring/clients-offline", map[string]string{"limit": "100"})
+		filter := func(v any) any {
+			if target == "" {
+				return v
+			}
+			b, _ := json.Marshal(v)
+			if strings.Contains(strings.ToLower(string(b)), target) {
+				return v
+			}
+			return map[string]any{"note": "no direct match in sample", "target": target}
+		}
+		b, _ := json.Marshal(map[string]any{
+			"target":         target,
+			"online_clients": filter(online),
+			"offline_clients": filter(offline),
+			"events":         pullJSON("/tools/events", nil),
+		})
+		return string(b), nil
+
+	case "probe_client_policy":
+		b, _ := json.Marshal(map[string]any{
+			"target":        target,
+			"qos_ip":        pullJSON("/network/qos/ip-limits", map[string]string{"limit": "100"}),
+			"qos_mac":       pullJSON("/network/qos/mac-limits", map[string]string{"limit": "100"}),
+			"mac_mode":      pullJSON("/security/mac-mode", nil),
+			"mac_rules":     pullJSON("/security/mac-rules", map[string]string{"limit": "100"}),
+			"timed_blocks":  func() any {
+				gdb := db.GetDB()
+				var rows []model.TimedClientBlock
+				if gdb != nil {
+					_ = gdb.WithContext(ctx).Where("router_name = ? AND status = 'active'", routerID).Limit(50).Find(&rows).Error
+				}
+				return rows
+			}(),
+		})
+		return string(b), nil
+
+	case "probe_security_posture":
+		b, _ := json.Marshal(map[string]any{
+			"dmz_rules":      pullJSON("/network/dmz/rules", nil),
+			"acl_rules":      pullJSON("/security/acl-rules", map[string]string{"limit": "100"}),
+			"mac_mode":       pullJSON("/security/mac-mode", nil),
+			"mac_rules":      pullJSON("/security/mac-rules", map[string]string{"limit": "100"}),
+			"port_conflicts": func() any {
+				// Quick port conflict count from managed ledger helper if DB available.
+				return pullJSON("/network/dnat/rules", map[string]string{"limit": "100"})
+			}(),
+		})
+		return string(b), nil
+
+	default:
+		return "", fmt.Errorf("unknown workflow probe: %s", probeName)
+	}
+}
+
+// Keep unused fence guard clean in ikuai_modules.go when only transitive callers need it.
+var _ = fence.Data
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
 

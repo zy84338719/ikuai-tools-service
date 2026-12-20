@@ -322,6 +322,9 @@ func registerAllRoutes(h *server.Hertz) {
 	chat.POST("/chat", apihandler.ChatStream)
 	chat.GET("/actions", apihandler.ListAgentActions)
 	chat.POST("/actions/:id/confirm", apihandler.ConfirmAgentAction)
+	chat.GET("/invocations", apihandler.ListAgentInvocations)
+	chat.GET("/workflows", apihandler.ListAgentWorkflows)
+	chat.POST("/workflows/:id/run", apihandler.RunAgentWorkflow)
 
 	// ── Portal branding & announcements ──
 	portal := h.Group("/api/v1/portal")

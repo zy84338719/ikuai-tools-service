@@ -11,95 +11,108 @@ import (
 
 	"github.com/cloudwego/hertz/pkg/app"
 	"github.com/google/uuid"
+	"github.com/oagentkit/guardx/logredact"
+	"github.com/oagentkit/guardx/toolfail"
+	"github.com/oekit/logx"
+	"github.com/yi-nology/goagent-kernel/commitgate"
+	"github.com/yi-nology/goagent-kernel/sideeffect"
+	"github.com/zy84338719/ikuai-tools-service/internal/agentcore"
 	"github.com/zy84338719/ikuai-tools-service/internal/ikuai"
 	"github.com/zy84338719/ikuai-tools-service/internal/pkg/resp"
 	"github.com/zy84338719/ikuai-tools-service/internal/repo/db"
 	"github.com/zy84338719/ikuai-tools-service/internal/repo/db/model"
+	"gorm.io/gorm"
 )
 
 type PendingAction struct {
-	ID        string         `json:"id"`
-	SessionID string         `json:"session_id"`
-	RouterID  string         `json:"router_id"`
-	ToolName  string         `json:"tool_name"`
-	Title     string         `json:"title"`
-	Summary   string         `json:"summary"`
-	Params    map[string]any `json:"params"`
-	Status    string         `json:"status"` // pending | executing | executed | rejected | failed | expired
-	Result    string         `json:"result,omitempty"`
-	Error     string         `json:"error,omitempty"`
-	CreatedAt time.Time      `json:"created_at"`
-	ExpiresAt time.Time      `json:"expires_at"`
-	DecidedAt *time.Time     `json:"decided_at,omitempty"`
+	ID             string         `json:"id"`
+	SessionID      string         `json:"session_id"`
+	RouterID       string         `json:"router_id"`
+	Resource       string         `json:"resource"`
+	ToolName       string         `json:"tool_name"`
+	Title          string         `json:"title"`
+	Summary        string         `json:"summary"`
+	Params         map[string]any `json:"params"`
+	PayloadDigest  string         `json:"payload_digest,omitempty"`
+	IdempotencyKey string         `json:"idempotency_key"`
+	RetrySafety    string         `json:"retry_safety"`
+	Status         string         `json:"status"` // pending | executing | executed | rejected | failed | uncertain | expired
+	Result         string         `json:"result,omitempty"`
+	Error          string         `json:"error,omitempty"`
+	FailureClass   string         `json:"failure_class,omitempty"`
+	Retryable      bool           `json:"retryable"`
+	CreatedAt      time.Time      `json:"created_at"`
+	ExpiresAt      time.Time      `json:"expires_at"`
+	DecidedAt      *time.Time     `json:"decided_at,omitempty"`
 }
 
 var (
-	pendingActionsMu sync.RWMutex
-	pendingActions   = map[string]*PendingAction{}
+	agentCoreOnce sync.Once
+	agentToolCh   *agentcore.ToolChain
+	agentEffStore *agentcore.EffectStore
+	agentRunner   *sideeffect.Runner
+	agentGate     *commitgate.Guard
 )
 
-const pendingActionTTL = 15 * time.Minute
-
-func savePendingAction(a *PendingAction) {
-	pendingActionsMu.Lock()
-	defer pendingActionsMu.Unlock()
-	now := time.Now()
-	for _, v := range pendingActions {
-		if now.After(v.ExpiresAt) && v.Status == "pending" {
-			v.Status = "expired"
+func initAgentCore() {
+	agentCoreOnce.Do(func() {
+		agentEffStore = agentcore.NewEffectStore(db.GetDB())
+		agentRunner = agentcore.NewRunner(agentEffStore, 20*time.Second)
+		agentGate = agentcore.NewCommitGuard()
+		ch, err := agentcore.NewToolChain(nil, executeRawRouterTool)
+		if err != nil {
+			logx.Error("init agentcore ToolChain failed", "err", err)
+			return
 		}
-	}
-	if len(pendingActions) > 200 {
-		cutoff := now.Add(-30 * time.Minute)
-		for key, v := range pendingActions {
-			if v.CreatedAt.Before(cutoff) {
-				delete(pendingActions, key)
-			}
-		}
-	}
-	pendingActions[a.ID] = a
+		agentToolCh = ch
+	})
 }
 
-func getPendingAction(id string) *PendingAction {
-	pendingActionsMu.RLock()
-	defer pendingActionsMu.RUnlock()
-	a, ok := pendingActions[id]
-	if !ok {
-		return nil
-	}
-	cp := *a
-	if cp.Params != nil {
-		cp.Params = cloneMap(cp.Params)
-	}
-	return &cp
+func getAgentToolChain() *agentcore.ToolChain {
+	initAgentCore()
+	return agentToolCh
 }
 
-func listPendingActions(sessionID, routerID string) []PendingAction {
-	pendingActionsMu.RLock()
-	defer pendingActionsMu.RUnlock()
-	now := time.Now()
-	out := make([]PendingAction, 0, len(pendingActions))
-	for _, a := range pendingActions {
-		if sessionID != "" && a.SessionID != sessionID {
-			continue
-		}
-		if routerID != "" && a.RouterID != routerID {
-			continue
-		}
-		cp := *a
-		if now.After(cp.ExpiresAt) && cp.Status == "pending" {
-			cp.Status = "expired"
-		}
-		out = append(out, cp)
-	}
-	return out
+func getAgentRunner() *sideeffect.Runner {
+	initAgentCore()
+	return agentRunner
 }
 
-func cloneMap(in map[string]any) map[string]any {
-	b, _ := json.Marshal(in)
-	var out map[string]any
-	_ = json.Unmarshal(b, &out)
-	return out
+func getAgentCommitGate() *commitgate.Guard {
+	initAgentCore()
+	return agentGate
+}
+
+func pendingActionFromRow(r *model.AIPendingAction) PendingAction {
+	params := map[string]any{}
+	if strings.TrimSpace(r.ParamsJSON) != "" {
+		_ = json.Unmarshal([]byte(r.ParamsJSON), &params)
+	}
+	status := r.Status
+	if status == "pending" && time.Now().After(r.ExpiresAt) {
+		status = "expired"
+	}
+	return PendingAction{
+		ID:             r.ID,
+		SessionID:      r.SessionID,
+		RouterID:       r.RouterID,
+		Resource:       r.Resource,
+		ToolName:       r.ToolName,
+		Title:          r.Title,
+		Summary:        r.Summary,
+		Params:         params,
+		PayloadDigest:  r.PayloadDigest,
+		IdempotencyKey: r.IdempotencyKey,
+		RetrySafety:    r.RetrySafety,
+		Status:         status,
+		Result:         r.Result,
+		Error:          r.Error,
+		FailureClass:   r.FailureClass,
+		Retryable:      r.Retryable,
+		CreatedAt:      r.CreatedAt,
+		ExpiresAt:      r.ExpiresAt,
+		DecidedAt:      r.DecidedAt,
+	}
 }
 
 // aiToolDefinitions returns the OpenAI-compatible tool schema exposed to the AI assistant.
@@ -125,7 +138,6 @@ func aiToolDefinitions() []map[string]any {
 	intProp := func(desc string) map[string]any { return map[string]any{"type": "integer", "description": desc} }
 
 	return []map[string]any{
-		// Read-only tools (auto-executed inside the multi-turn loop)
 		fn("get_overview", "获取当前路由器的实时总览（CPU/内存/连接数/在线终端统计/接口速率）", map[string]any{}, nil),
 		fn("list_online_clients", "查询当前在线 IPv4 终端列表（IP、MAC、主机名、上下行流量、连接数）", map[string]any{
 			"limit": intProp("返回条数，默认 50"),
@@ -133,9 +145,8 @@ func aiToolDefinitions() []map[string]any {
 		fn("list_port_mappings", "查询当前路由器的 DNAT 端口映射规则列表", map[string]any{}, nil),
 		fn("list_docker_containers", "查询路由器上运行的 Docker 容器列表与运行状态", map[string]any{}, nil),
 		fn("list_wol_devices", "查询已录入的远程开机 (WOL) 设备列表", map[string]any{}, nil),
-		fn("get_health_score", "获取路由器综合健康分与异常体检项", map[string]any{}, nil),
+		fn("get_health_score", "获取路由器综合健康分、WAN 链路质量与异常体检项", map[string]any{}, nil),
 
-		// Write-proposal tools (require explicit human confirmation via UI card!)
 		fn("block_client", "提议封禁指定 MAC 地址的终端（需用户确认后才会下发到路由器）", map[string]any{
 			"mac":     strProp("终端 MAC 地址，例如 aa:bb:cc:dd:ee:ff"),
 			"minutes": intProp("封禁时长（分钟），0 表示永久封禁，默认 60"),
@@ -166,34 +177,29 @@ func aiToolDefinitions() []map[string]any {
 }
 
 func isWriteAITool(name string) bool {
-	switch name {
-	case "block_client", "unblock_client", "kick_client", "wake_wol", "create_port_mapping", "reconnect_wan":
-		return true
-	default:
-		return false
-	}
+	spec, ok := agentcore.DefaultToolSpecs()[name]
+	return ok && spec.RiskLevel == "write"
 }
 
-// executeReadTool executes a read-only tool directly against the active router or DB.
-func executeReadTool(ctx context.Context, routerName, toolName, argsJSON string) (string, error) {
-	m := ikuai.GetRegistry().Get(routerName)
+// executeRawRouterTool executes a tool against the router or DB when already approved
+// by the non-bypassable ToolChain (read tools or human-confirmed write actions).
+func executeRawRouterTool(ctx context.Context, routerName, toolName, argsJSON string) (string, error) {
 	switch toolName {
 	case "get_overview":
+		m := ikuai.GetRegistry().Get(routerName)
 		if m == nil {
-			return "", fmt.Errorf("router %q not found", routerName)
+			return "", toolfail.New(toolfail.ClassNotFound, "router_missing", fmt.Sprintf("router %q not found", routerName))
 		}
 		b, err := buildOverviewPayload(ctx, m)
 		if err != nil {
 			return "", err
 		}
-		if len(b) > 8000 {
-			return string(b[:8000]) + "...(truncated)", nil
-		}
 		return string(b), nil
 
 	case "list_online_clients":
+		m := ikuai.GetRegistry().Get(routerName)
 		if m == nil {
-			return "", fmt.Errorf("router %q not found", routerName)
+			return "", toolfail.New(toolfail.ClassNotFound, "router_missing", fmt.Sprintf("router %q not found", routerName))
 		}
 		limit := "50"
 		var args struct {
@@ -206,34 +212,27 @@ func executeReadTool(ctx context.Context, routerName, toolName, argsJSON string)
 		if err != nil {
 			return "", err
 		}
-		if len(raw) > 8000 {
-			return string(raw[:8000]) + "...(truncated)", nil
-		}
 		return string(raw), nil
 
 	case "list_port_mappings":
+		m := ikuai.GetRegistry().Get(routerName)
 		if m == nil {
-			return "", fmt.Errorf("router %q not found", routerName)
+			return "", toolfail.New(toolfail.ClassNotFound, "router_missing", fmt.Sprintf("router %q not found", routerName))
 		}
 		raw, err := m.RawCall(ctx, "GET", "/network/dnat/rules", map[string]string{"limit": "100"}, nil, false)
 		if err != nil {
 			return "", err
 		}
-		if len(raw) > 8000 {
-			return string(raw[:8000]) + "...(truncated)", nil
-		}
 		return string(raw), nil
 
 	case "list_docker_containers":
+		m := ikuai.GetRegistry().Get(routerName)
 		if m == nil {
-			return "", fmt.Errorf("router %q not found", routerName)
+			return "", toolfail.New(toolfail.ClassNotFound, "router_missing", fmt.Sprintf("router %q not found", routerName))
 		}
 		raw, err := m.RawCall(ctx, "GET", "/docker/containers", map[string]string{"limit": "100"}, nil, false)
 		if err != nil {
 			return "", err
-		}
-		if len(raw) > 8000 {
-			return string(raw[:8000]) + "...(truncated)", nil
 		}
 		return string(raw), nil
 
@@ -247,8 +246,9 @@ func executeReadTool(ctx context.Context, routerName, toolName, argsJSON string)
 		return string(b), nil
 
 	case "get_health_score":
+		m := ikuai.GetRegistry().Get(routerName)
 		if m == nil {
-			return "", fmt.Errorf("router %q not found", routerName)
+			return "", toolfail.New(toolfail.ClassNotFound, "router_missing", fmt.Sprintf("router %q not found", routerName))
 		}
 		hpRaw, _ := m.RawCall(ctx, "GET", "/homepage", map[string]string{"TYPE": "comprehensive_health"}, nil, false)
 		chkRaw, _ := m.RawCall(ctx, "GET", "/iksyscheck", map[string]string{"TYPE": "data"}, nil, false)
@@ -259,12 +259,29 @@ func executeReadTool(ctx context.Context, routerName, toolName, argsJSON string)
 		return string(b), nil
 
 	default:
-		return "", fmt.Errorf("unknown read tool: %s", toolName)
+		if act, err := loadActionByID(ctx, routerName, toolName); err == nil {
+			return executeConfirmedAction(ctx, act)
+		}
+		return "", toolfail.New(toolfail.ClassInvalidArgument, "unknown_tool", fmt.Sprintf("unsupported raw tool: %s", toolName))
 	}
 }
 
-// proposeWriteTool creates a PendingAction awaiting explicit user confirmation.
-func proposeWriteTool(sessionID, routerName, toolName, argsJSON string) (*PendingAction, error) {
+func loadActionByID(ctx context.Context, routerID, toolName string) (*PendingAction, error) {
+	gdb := db.GetDB()
+	if gdb == nil {
+		return nil, gorm.ErrRecordNotFound
+	}
+	var row model.AIPendingAction
+	if err := gdb.WithContext(ctx).Where("router_id = ? AND tool_name = ?", routerID, toolName).Order("created_at DESC").First(&row).Error; err != nil {
+		return nil, err
+	}
+	pa := pendingActionFromRow(&row)
+	return &pa, nil
+}
+
+// proposeWriteTool validates parameters and persists a durable AIPendingAction
+// to SQLite with a deterministic scoped idempotency key and explicit RetrySafety.
+func proposeWriteTool(ctx context.Context, sessionID, routerName, toolName, argsJSON string) (*PendingAction, error) {
 	params := map[string]any{}
 	if strings.TrimSpace(argsJSON) != "" {
 		if err := json.Unmarshal([]byte(argsJSON), &params); err != nil {
@@ -275,14 +292,14 @@ func proposeWriteTool(sessionID, routerName, toolName, argsJSON string) (*Pendin
 	var title, summary string
 	switch toolName {
 	case "block_client":
-		mac := normalizeMAC(fmt.Sprint(params["mac"]))
+		mac := normalizeMAC(agentcore.CleanStr(params["mac"]))
 		if mac == "" {
 			return nil, fmt.Errorf("block_client requires valid mac")
 		}
 		params["mac"] = mac
 		mins := int(anyNum(params["minutes"]))
 		params["minutes"] = mins
-		reason, _ := params["reason"].(string)
+		reason := agentcore.CleanStr(params["reason"])
 		dur := "永久封禁"
 		if mins > 0 {
 			dur = fmt.Sprintf("封禁 %d 分钟（到期自动解封）", mins)
@@ -294,16 +311,16 @@ func proposeWriteTool(sessionID, routerName, toolName, argsJSON string) (*Pendin
 		}
 
 	case "unblock_client":
-		mac := normalizeMAC(fmt.Sprint(params["mac"]))
+		mac := normalizeMAC(agentcore.CleanStr(params["mac"]))
 		if mac == "" {
 			return nil, fmt.Errorf("unblock_client requires valid mac")
 		}
 		params["mac"] = mac
 		title = fmt.Sprintf("解封终端 %s", mac)
-		summary = "移除该终端的 MAC 封禁规则"
+		summary = "移除该终端的 MAC 封禁规则（幂等操作）"
 
 	case "kick_client":
-		ip := cleanStrParam(params["ip_addr"])
+		ip := agentcore.CleanStr(params["ip_addr"])
 		if ip == "" {
 			return nil, fmt.Errorf("kick_client requires ip_addr")
 		}
@@ -312,8 +329,8 @@ func proposeWriteTool(sessionID, routerName, toolName, argsJSON string) (*Pendin
 		summary = "强制断开该终端的在线认证会话"
 
 	case "wake_wol":
-		dev, _ := params["device"].(string)
-		mac := normalizeMAC(fmt.Sprint(params["mac"]))
+		dev := agentcore.CleanStr(params["device"])
+		mac := normalizeMAC(agentcore.CleanStr(params["mac"]))
 		params["mac"] = mac
 		if dev == "" && mac == "" {
 			return nil, fmt.Errorf("wake_wol requires device or mac")
@@ -326,14 +343,14 @@ func proposeWriteTool(sessionID, routerName, toolName, argsJSON string) (*Pendin
 		if mac != "" && dev != "" {
 			summary = fmt.Sprintf("向 %s 发送 Wake-on-LAN 魔术包", mac)
 		} else {
-			summary = "发送 Wake-on-LAN 魔术包唤醒设备"
+			summary = "发送 Wake-on-LAN 魔术包唤醒设备（幂等操作）"
 		}
 
 	case "create_port_mapping":
-		wanPort := cleanStrParam(params["wan_port"])
-		lanAddr := cleanStrParam(params["lan_addr"])
-		lanPort := cleanStrParam(params["lan_port"])
-		proto := cleanStrParam(params["protocol"])
+		wanPort := agentcore.CleanStr(params["wan_port"])
+		lanAddr := agentcore.CleanStr(params["lan_addr"])
+		lanPort := agentcore.CleanStr(params["lan_port"])
+		proto := agentcore.CleanStr(params["protocol"])
 		if proto == "" {
 			proto = "tcp+udp"
 			params["protocol"] = proto
@@ -357,49 +374,61 @@ func proposeWriteTool(sessionID, routerName, toolName, argsJSON string) (*Pendin
 		return nil, fmt.Errorf("unsupported write tool: %s", toolName)
 	}
 
-	now := time.Now()
-	act := &PendingAction{
-		ID:        "act_" + strings.ReplaceAll(uuid.NewString(), "-", "")[:14],
-		SessionID: sessionID,
-		RouterID:  routerName,
-		ToolName:  toolName,
-		Title:     title,
-		Summary:   summary,
-		Params:    params,
-		Status:    "pending",
-		CreatedAt: now,
-		ExpiresAt: now.Add(pendingActionTTL),
+	spec := agentcore.DefaultToolSpecs()[toolName]
+	safetyStr := "unsafe"
+	if spec.RetrySafety == sideeffect.RetrySafetySafe {
+		safetyStr = "safe"
 	}
-	savePendingAction(act)
-	return act, nil
-}
+	paramsBytes, _ := json.Marshal(params)
+	paramsStr := string(paramsBytes)
+	if routerName == "" {
+		routerName = "default"
+	}
 
-func cleanStrParam(v any) string {
-	if v == nil {
-		return ""
+	now := time.Now()
+	actID := "act_" + strings.ReplaceAll(uuid.NewString(), "-", "")[:14]
+	idemKey := string(sideeffect.NewActionKeyBuilderFor(routerName, "ikuai-agent").Key(actID))
+	row := &model.AIPendingAction{
+		ID:             actID,
+		SessionID:      sessionID,
+		RouterID:       routerName,
+		Resource:       routerName + "/" + spec.ResourceTag,
+		ToolName:       toolName,
+		Title:          title,
+		Summary:        summary,
+		ParamsJSON:     paramsStr,
+		PayloadDigest:  sideeffect.HashPayload(paramsBytes),
+		IdempotencyKey: idemKey,
+		RetrySafety:    safetyStr,
+		Status:         "pending",
+		CreatedAt:      now,
+		ExpiresAt:      now.Add(15 * time.Minute),
 	}
-	s := strings.TrimSpace(fmt.Sprint(v))
-	if s == "<nil>" {
-		return ""
+
+	if gdb := db.GetDB(); gdb != nil {
+		if err := gdb.WithContext(ctx).Create(row).Error; err != nil {
+			return nil, fmt.Errorf("persist pending action: %w", err)
+		}
 	}
-	return s
+	pa := pendingActionFromRow(row)
+	return &pa, nil
 }
 
 // executeConfirmedAction runs an approved write action against the target router.
 func executeConfirmedAction(ctx context.Context, act *PendingAction) (string, error) {
 	m := ikuai.GetRegistry().Get(act.RouterID)
 	if m == nil {
-		return "", fmt.Errorf("router %q not found", act.RouterID)
+		return "", toolfail.New(toolfail.ClassNotFound, "router_missing", fmt.Sprintf("router %q not found", act.RouterID))
 	}
 	switch act.ToolName {
 	case "block_client":
-		mac := normalizeMAC(fmt.Sprint(act.Params["mac"]))
+		mac := normalizeMAC(agentcore.CleanStr(act.Params["mac"]))
 		mins := int(anyNum(act.Params["minutes"]))
-		reason, _ := act.Params["reason"].(string)
+		reason := agentcore.CleanStr(act.Params["reason"])
 		if modeRaw, err := m.RawCall(ctx, "GET", "/security/mac-mode", nil, nil, false); err == nil {
 			if modeObj := unwrapMap(modeRaw); modeObj != nil {
 				if v, ok := firstNumeric(modeObj, "mode"); ok && int(v) != 0 {
-					return "", fmt.Errorf("当前处于 MAC 白名单模式，请先切换为黑名单模式")
+					return "", toolfail.New(toolfail.ClassInvalidArgument, "mac_whitelist_mode", "当前处于 MAC 白名单模式，请先切换为黑名单模式")
 				}
 			}
 		}
@@ -435,7 +464,7 @@ func executeConfirmedAction(ctx context.Context, act *PendingAction) (string, er
 		return fmt.Sprintf("已封禁 %s（规则 #%d）", mac, ruleID), nil
 
 	case "unblock_client":
-		mac := normalizeMAC(fmt.Sprint(act.Params["mac"]))
+		mac := normalizeMAC(agentcore.CleanStr(act.Params["mac"]))
 		tag := blockRuleTag(mac)
 		if err := deleteMACRulesByTag(ctx, m, tag); err != nil {
 			return "", err
@@ -450,9 +479,9 @@ func executeConfirmedAction(ctx context.Context, act *PendingAction) (string, er
 
 	case "kick_client":
 		body := map[string]any{
-			"ip_addr": strings.TrimSpace(fmt.Sprint(act.Params["ip_addr"])),
+			"ip_addr": agentcore.CleanStr(act.Params["ip_addr"]),
 		}
-		if mac, _ := act.Params["mac"].(string); strings.TrimSpace(mac) != "" {
+		if mac := agentcore.CleanStr(act.Params["mac"]); mac != "" {
 			body["mac"] = normalizeMAC(mac)
 		}
 		if _, err := m.RawCall(ctx, "POST", "/auth/online-users/kick", nil, body, false); err != nil {
@@ -461,8 +490,8 @@ func executeConfirmedAction(ctx context.Context, act *PendingAction) (string, er
 		return fmt.Sprintf("已踢下线 %v", body["ip_addr"]), nil
 
 	case "wake_wol":
-		dev, _ := act.Params["device"].(string)
-		mac := normalizeMAC(fmt.Sprint(act.Params["mac"]))
+		dev := agentcore.CleanStr(act.Params["device"])
+		mac := normalizeMAC(agentcore.CleanStr(act.Params["mac"]))
 		msg, err := ExecuteWOL(ctx, WOLRequest{
 			DeviceName: dev, MAC: mac, RouterName: act.RouterID, Channel: "ai_assistant", Actor: "AIAssistant",
 		})
@@ -472,14 +501,14 @@ func executeConfirmedAction(ctx context.Context, act *PendingAction) (string, er
 		return msg, nil
 
 	case "create_port_mapping":
-		wanPort := strings.TrimSpace(fmt.Sprint(act.Params["wan_port"]))
-		lanAddr := strings.TrimSpace(fmt.Sprint(act.Params["lan_addr"]))
-		lanPort := strings.TrimSpace(fmt.Sprint(act.Params["lan_port"]))
-		proto, _ := act.Params["protocol"].(string)
+		wanPort := agentcore.CleanStr(act.Params["wan_port"])
+		lanAddr := agentcore.CleanStr(act.Params["lan_addr"])
+		lanPort := agentcore.CleanStr(act.Params["lan_port"])
+		proto := agentcore.CleanStr(act.Params["protocol"])
 		if proto == "" {
 			proto = "tcp+udp"
 		}
-		comment, _ := act.Params["comment"].(string)
+		comment := agentcore.CleanStr(act.Params["comment"])
 		if comment == "" {
 			comment = "AI Assistant"
 		}
@@ -496,7 +525,7 @@ func executeConfirmedAction(ctx context.Context, act *PendingAction) (string, er
 		if err != nil {
 			return "", err
 		}
-		return fmt.Sprintf("已创建端口映射 :%s → %s:%s (%s)", wanPort, lanAddr, lanPort, string(raw)), nil
+		return fmt.Sprintf("已创建端口映射 :%s → %s:%s (%s)", wanPort, lanAddr, lanPort, logredact.Redact(string(raw))), nil
 
 	case "reconnect_wan":
 		ifaceID := int(anyNum(act.Params["interface_id"]))
@@ -509,20 +538,49 @@ func executeConfirmedAction(ctx context.Context, act *PendingAction) (string, er
 		return fmt.Sprintf("已触发 WAN #%d 重拨", ifaceID), nil
 
 	default:
-		return "", fmt.Errorf("unsupported action: %s", act.ToolName)
+		return "", toolfail.New(toolfail.ClassInvalidArgument, "unsupported_action", "unsupported action: "+act.ToolName)
 	}
 }
 
-func ListAgentActions(_ context.Context, c *app.RequestContext) {
+func ListAgentActions(ctx context.Context, c *app.RequestContext) {
 	sid := strings.TrimSpace(string(c.Query("session_id")))
 	rid := strings.TrimSpace(string(c.Query("router_id")))
-	resp.Success(c, listPendingActions(sid, rid))
+	gdb := db.GetDB()
+	if gdb == nil {
+		resp.Success(c, []PendingAction{})
+		return
+	}
+	q := gdb.WithContext(ctx).Order("created_at DESC").Limit(100)
+	if sid != "" {
+		q = q.Where("session_id = ?", sid)
+	}
+	if rid != "" {
+		q = q.Where("router_id = ?", rid)
+	}
+	var rows []model.AIPendingAction
+	if err := q.Find(&rows).Error; err != nil {
+		resp.InternalError(c, err.Error())
+		return
+	}
+	out := make([]PendingAction, 0, len(rows))
+	for i := range rows {
+		out = append(out, pendingActionFromRow(&rows[i]))
+	}
+	resp.Success(c, out)
 }
 
+// ConfirmAgentAction executes or rejects a persisted AIPendingAction through the
+// goagent-kernel/sideeffect Runner (single-winner DB lease + idempotent replay)
+// and commitgate.Guard (terminal-state exclusivity).
 func ConfirmAgentAction(ctx context.Context, c *app.RequestContext) {
 	id := strings.TrimSpace(string(c.Param("id")))
 	if id == "" {
 		resp.BadRequest(c, "action id is required")
+		return
+	}
+	gdb := db.GetDB()
+	if gdb == nil {
+		resp.InternalError(c, "database not initialized")
 		return
 	}
 	var req struct {
@@ -534,67 +592,115 @@ func ConfirmAgentAction(ctx context.Context, c *app.RequestContext) {
 		approve = *req.Approve
 	}
 
-	// Atomic state transition to prevent double confirmation.
-	pendingActionsMu.Lock()
-	act, ok := pendingActions[id]
-	if !ok {
-		pendingActionsMu.Unlock()
+	var row model.AIPendingAction
+	if err := gdb.WithContext(ctx).Where("id = ?", id).First(&row).Error; err != nil {
 		resp.NotFound(c, "action not found")
 		return
 	}
-	if act.Status != "pending" {
-		cp := *act
-		pendingActionsMu.Unlock()
-		resp.BadRequest(c, fmt.Sprintf("action already %s", cp.Status))
+	if row.Status != "pending" {
+		resp.BadRequest(c, fmt.Sprintf("action already %s", row.Status))
 		return
 	}
 	now := time.Now()
-	if now.After(act.ExpiresAt) {
-		act.Status = "expired"
-		pendingActionsMu.Unlock()
+	if now.After(row.ExpiresAt) {
+		_ = gdb.WithContext(ctx).Model(&row).Updates(map[string]any{"status": "expired", "decided_at": &now}).Error
 		resp.BadRequest(c, "action expired")
 		return
 	}
+
 	if !approve {
-		act.Status = "rejected"
-		act.DecidedAt = &now
-		cp := *act
-		pendingActionsMu.Unlock()
-		writeAIActionAudit(ctx, &cp, "rejected")
-		resp.Success(c, cp)
+		// Atomic CAS transition pending -> rejected.
+		res := gdb.WithContext(ctx).Model(&model.AIPendingAction{}).
+			Where("id = ? AND status = 'pending'", id).
+			Updates(map[string]any{"status": "rejected", "decided_at": &now})
+		if res.Error != nil || res.RowsAffected == 0 {
+			resp.BadRequest(c, "action already decided")
+			return
+		}
+		_ = gdb.WithContext(ctx).Where("id = ?", id).First(&row).Error
+		writeAIActionAudit(ctx, &row, "rejected")
+		resp.Success(c, pendingActionFromRow(&row))
 		return
 	}
-	act.Status = "executing"
-	cp := *act
-	pendingActionsMu.Unlock()
+
+	// Single-winner terminal commit gate + sideeffect.Runner idempotency + lease fencing.
+	gate := getAgentCommitGate()
+	ref := commitgate.Ref{RunID: row.SessionID, Step: row.ID}
+	commitLease, gateErr := gate.Acquire(ctx, commitgate.Commit{
+		Ref: ref, Status: "executing", Branch: "human_confirm",
+	})
+	if gateErr != nil {
+		resp.BadRequest(c, gateErr.Error())
+		return
+	}
+	defer gate.ReleaseLease(ctx, commitLease)
+
+	pa := pendingActionFromRow(&row)
+	act := agentcore.ActionForPending(&row)
+	runner := getAgentRunner()
 
 	execCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
-	result, err := executeConfirmedAction(execCtx, &cp)
+
+	eff := sideeffect.Effect{
+		Prepare: func(_ context.Context) (any, error) {
+			return pa, nil
+		},
+		Apply: func(applyCtx context.Context, prepared any, _ sideeffect.Lease) (sideeffect.Result, error) {
+			target := prepared.(*PendingAction)
+			applyCtx = agentcore.WithExecMeta(applyCtx, &agentcore.ExecutionContext{
+				CallID:           target.ID,
+				SessionID:        target.SessionID,
+				RouterID:         target.RouterID,
+				Caller:           "human_confirm",
+				AllowWriteDirect: true,
+			})
+			out, err := executeConfirmedAction(applyCtx, target)
+			if err != nil {
+				return sideeffect.Result{}, err
+			}
+			return sideeffect.Result{Payload: []byte(out)}, nil
+		},
+	}
+
+	seRes, _, err := runner.ExecuteWith(execCtx, act, eff)
 	doneAt := time.Now()
 
-	pendingActionsMu.Lock()
-	act.DecidedAt = &doneAt
 	if err != nil {
-		act.Status = "failed"
-		act.Error = err.Error()
-	} else {
-		act.Status = "executed"
-		act.Result = result
-	}
-	final := *act
-	pendingActionsMu.Unlock()
-
-	if err != nil {
-		writeAIActionAudit(ctx, &final, "failed")
-		resp.ErrorWithMessage(c, 1008, err.Error())
+		cls := toolfail.Classify(err)
+		errMsg := logredact.Redact(err.Error())
+		status := "failed"
+		if cls == toolfail.ClassUnknown && row.RetrySafety == "unsafe" {
+			status = "uncertain"
+		}
+		_ = gdb.WithContext(ctx).Model(&model.AIPendingAction{}).Where("id = ?", id).Updates(map[string]any{
+			"status":        status,
+			"error":         errMsg,
+			"failure_class": string(cls),
+			"retryable":     toolfail.Retryable(err),
+			"decided_at":    &doneAt,
+		}).Error
+		_ = gdb.WithContext(ctx).Where("id = ?", id).First(&row).Error
+		writeAIActionAudit(ctx, &row, status)
+		resp.ErrorWithMessage(c, 1008, errMsg)
 		return
 	}
-	writeAIActionAudit(ctx, &final, "executed")
-	resp.Success(c, final)
+
+	if seRes == sideeffect.OutcomeContended {
+		resp.BadRequest(c, "action is already executing")
+		return
+	}
+	if seRes == sideeffect.OutcomeUncertain {
+		resp.BadRequest(c, "action outcome is uncertain and requires reconciliation")
+		return
+	}
+
+	_ = gdb.WithContext(ctx).Where("id = ?", id).First(&row).Error
+	writeAIActionAudit(ctx, &row, "executed")
+	resp.Success(c, pendingActionFromRow(&row))
 }
 
-func writeAIActionAudit(ctx context.Context, act *PendingAction, actionStatus string) {
+func writeAIActionAudit(ctx context.Context, act *model.AIPendingAction, actionStatus string) {
 	gdb := db.GetDB()
 	if gdb == nil {
 		return
@@ -602,7 +708,7 @@ func writeAIActionAudit(ctx context.Context, act *PendingAction, actionStatus st
 	status := 200
 	if actionStatus == "rejected" {
 		status = 204
-	} else if actionStatus == "failed" {
+	} else if actionStatus == "failed" || actionStatus == "uncertain" {
 		status = 500
 	}
 	_ = gdb.WithContext(ctx).Create(&model.AuditLog{
@@ -613,4 +719,67 @@ func writeAIActionAudit(ctx context.Context, act *PendingAction, actionStatus st
 		Status:   status,
 		IP:       "internal",
 	}).Error
+}
+
+// ListAgentInvocations returns the durable Tool Invocation Journal (AIInvocationLog).
+func ListAgentInvocations(ctx context.Context, c *app.RequestContext) {
+	sid := strings.TrimSpace(string(c.Query("session_id")))
+	rid := strings.TrimSpace(string(c.Query("router_id")))
+	limit := 60
+	if raw := string(c.Query("limit")); raw != "" {
+		if n, err := strconv.Atoi(raw); err == nil && n > 0 && n <= 200 {
+			limit = n
+		}
+	}
+	gdb := db.GetDB()
+	if gdb == nil {
+		resp.Success(c, []model.AIInvocationLog{})
+		return
+	}
+	q := gdb.WithContext(ctx).Order("id DESC").Limit(limit)
+	if sid != "" {
+		q = q.Where("session_id = ?", sid)
+	}
+	if rid != "" {
+		q = q.Where("router_id = ?", rid)
+	}
+	var logs []model.AIInvocationLog
+	if err := q.Find(&logs).Error; err != nil {
+		resp.InternalError(c, err.Error())
+		return
+	}
+	resp.Success(c, logs)
+}
+
+// ListAgentWorkflows returns the deterministic SOP workflow catalog + recent execution history.
+func ListAgentWorkflows(ctx context.Context, c *app.RequestContext) {
+	rid := strings.TrimSpace(string(c.Query("router_id")))
+	var runs []model.AIWorkflowRun
+	if gdb := db.GetDB(); gdb != nil {
+		q := gdb.WithContext(ctx).Order("id DESC").Limit(20)
+		if rid != "" {
+			q = q.Where("router_id = ?", rid)
+		}
+		_ = q.Find(&runs).Error
+	}
+	type wfSummary struct {
+		ID          string `json:"id"`
+		Title       string `json:"title"`
+		Description string `json:"description"`
+		NeedsTarget bool   `json:"needs_target"`
+		TargetHint  string `json:"target_hint,omitempty"`
+		StepCount   int    `json:"step_count"`
+	}
+	defs := agentcore.AllWorkflows()
+	catalog := make([]wfSummary, 0, len(defs))
+	for _, d := range defs {
+		catalog = append(catalog, wfSummary{
+			ID: d.ID, Title: d.Title, Description: d.Description,
+			NeedsTarget: d.NeedsTarget, TargetHint: d.TargetHint, StepCount: len(d.Steps),
+		})
+	}
+	resp.Success(c, map[string]any{
+		"workflows": catalog,
+		"runs":      runs,
+	})
 }
