@@ -21,8 +21,8 @@ func TestAIToolDefinitionsAndClassification(t *testing.T) {
 			readCount++
 		}
 	}
-	if readCount != 6 || writeCount != 6 {
-		t.Fatalf("expected 6 read + 6 write tools, got %d read + %d write", readCount, writeCount)
+	if readCount != 7 || writeCount != 6 {
+		t.Fatalf("expected 7 read + 6 write tools, got %d read + %d write", readCount, writeCount)
 	}
 }
 

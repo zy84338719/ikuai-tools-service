@@ -105,8 +105,8 @@ type IKuaiConfig struct {
 	Token    string `yaml:"token"`
 	Insecure bool   `yaml:"insecure" default:"true"`
 	Timeout  int    `yaml:"timeout" default:"30"`
-	Username string `yaml:"username"`
-	Password string `yaml:"password"`
+	Username string `yaml:"username" env:"IKUAI_USERNAME"`
+	Password string `yaml:"password" env:"IKUAI_PASSWORD"`
 }
 
 type MetricsConfig struct {

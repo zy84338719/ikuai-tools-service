@@ -13,12 +13,13 @@ import (
 	"time"
 
 	"github.com/cloudwego/hertz/pkg/app"
+	"github.com/zy84338719/ikuai-tools-service/internal/ikuai"
 	"github.com/zy84338719/ikuai-tools-service/internal/pkg/resp"
 	"github.com/zy84338719/ikuai-tools-service/internal/repo/db"
 	"github.com/zy84338719/ikuai-tools-service/internal/repo/db/model"
 )
 
-// ── iKuai 4.0 Native Docker API Helpers ───────────────────────────────────────
+// ── iKuai 4.0 Native /Action/call Helpers (Session Cookie Auth) ───────────────
 
 func dockerAction(ctx context.Context, c *app.RequestContext, funcName, action string, param map[string]any) (json.RawMessage, error) {
 	if param == nil {
@@ -32,12 +33,33 @@ func rawActionCall(ctx context.Context, c *app.RequestContext, funcName, action 
 	if m == nil {
 		return nil, fmt.Errorf("router not found")
 	}
-	body := map[string]any{
-		"func_name": funcName,
-		"action":    action,
-		"param":     param,
+	raw, err := m.SessionActionCall(ctx, funcName, action, param, isDryRun(c))
+	if err != nil {
+		return nil, err
 	}
-	return m.RawCall(ctx, "POST", "/Action/call", nil, body, isDryRun(c))
+	if isDryRun(c) {
+		return raw, nil
+	}
+	if err := ikuai.ParseActionEnvelope(raw); err != nil {
+		return nil, err
+	}
+	return raw, nil
+}
+
+// UnwrapActionResults extracts the inner "results" map from an /Action/call response
+// (handling both {"code":0,"results":{...}} and already-unwrapped objects).
+func UnwrapActionResults(raw json.RawMessage) map[string]any {
+	var obj map[string]any
+	if err := json.Unmarshal(raw, &obj); err != nil || obj == nil {
+		return map[string]any{}
+	}
+	if res, ok := obj["results"].(map[string]any); ok {
+		return res
+	}
+	if data, ok := obj["data"].(map[string]any); ok {
+		return data
+	}
+	return obj
 }
 
 func handleDockerRaw(ctx context.Context, c *app.RequestContext, funcName, action string, param map[string]any) {
@@ -46,7 +68,11 @@ func handleDockerRaw(ctx context.Context, c *app.RequestContext, funcName, actio
 		handleRawError(c, err)
 		return
 	}
-	writeRawJSON(c, raw)
+	if isDryRun(c) {
+		writeRawJSON(c, raw)
+		return
+	}
+	resp.Success(c, UnwrapActionResults(raw))
 }
 
 // EncodeIkuaiDockerStr encodes user-entered strings using iKuai 4.0's reversible
@@ -156,15 +182,22 @@ func nonNilSlice(in []map[string]any) []map[string]any {
 	return in
 }
 
-// ── Docker Server Endpoints (docker_server) ───────────────────────────────────
+// ── Docker Server Endpoints (docker / docker_server) ─────────────────────────
+
+func GetDockerPluginStatus(ctx context.Context, c *app.RequestContext) {
+	handleDockerRaw(ctx, c, "docker", "show", map[string]any{"TYPE": "docker_status,status"})
+}
+
+func InstallDockerPlugin(ctx context.Context, c *app.RequestContext) {
+	var req struct {
+		SrcDir string `json:"src_dir"`
+	}
+	_ = c.BindAndValidate(&req)
+	handleDockerRaw(ctx, c, "docker", "install", map[string]any{"src_dir": strings.TrimSpace(req.SrcDir)})
+}
 
 func GetDockerOverview(ctx context.Context, c *app.RequestContext) {
-	raw, err := dockerAction(ctx, c, "docker_server", "show", map[string]any{"TYPE": "overview"})
-	if err != nil {
-		handleRawError(c, err)
-		return
-	}
-	writeRawJSON(c, raw)
+	handleDockerRaw(ctx, c, "docker_server", "show", map[string]any{"TYPE": "overview"})
 }
 
 func GetDockerServerSettings(ctx context.Context, c *app.RequestContext) {
@@ -174,7 +207,10 @@ func GetDockerServerSettings(ctx context.Context, c *app.RequestContext) {
 		return
 	}
 	disksRaw, _ := dockerAction(ctx, c, "docker_server", "show", map[string]any{"TYPE": "disks"})
-	writeRawJSON(c, mergeDockerServerSettings(cfgRaw, disksRaw))
+	resp.Success(c, map[string]any{
+		"settings": UnwrapActionResults(cfgRaw),
+		"disks":    UnwrapActionResults(disksRaw),
+	})
 }
 
 func mergeDockerServerSettings(cfgRaw, disksRaw json.RawMessage) json.RawMessage {
@@ -606,11 +642,28 @@ func GetDockerComposeDetails(ctx context.Context, c *app.RequestContext) {
 	handleDockerRaw(ctx, c, "docker_compose", "show", map[string]any{"TYPE": "details", "id": id})
 }
 
+func GetDockerComposeDisks(ctx context.Context, c *app.RequestContext) {
+	src := strings.TrimSpace(string(c.Query("srcfile")))
+	if src == "" {
+		src = "/"
+	}
+	handleDockerRaw(ctx, c, "docker_compose", "show", map[string]any{"TYPE": "disks", "srcfile": src})
+}
+
+func CreateDockerCompose(ctx context.Context, c *app.RequestContext) {
+	var req map[string]any
+	if err := c.BindAndValidate(&req); err != nil {
+		resp.BadRequest(c, err.Error())
+		return
+	}
+	handleDockerRaw(ctx, c, "docker_compose", "add", req)
+}
+
 func DockerComposeAction(ctx context.Context, c *app.RequestContext) {
 	id := strings.TrimSpace(string(c.Param("id")))
 	act := strings.ToLower(strings.TrimSpace(string(c.Param("action"))))
 	switch act {
-	case "up", "down", "restart", "clean":
+	case "up", "down", "restart", "clean", "del", "export":
 		handleDockerRaw(ctx, c, "docker_compose", act, map[string]any{"id": id})
 	default:
 		resp.BadRequest(c, "unsupported compose action: "+act)
@@ -619,7 +672,13 @@ func DockerComposeAction(ctx context.Context, c *app.RequestContext) {
 
 func GetDockerComposeLogs(ctx context.Context, c *app.RequestContext) {
 	id := strings.TrimSpace(string(c.Param("id")))
-	handleDockerRaw(ctx, c, "docker_compose", "show", map[string]any{"TYPE": "logs", "id": id})
+	now := time.Now().Unix()
+	handleDockerRaw(ctx, c, "docker_compose", "show", map[string]any{
+		"TYPE":      "log",
+		"id":        id,
+		"starttime": now - 1800,
+		"stoptime":  now,
+	})
 }
 
 // ── Upstream OCI Manifest & Semantic Version Helpers ──────────────────────────

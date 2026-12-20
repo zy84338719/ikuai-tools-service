@@ -21,6 +21,8 @@ type Router struct {
 	AgentID       string    `gorm:"index;size:64" json:"agent_id"`
 	BaseURL       string    `gorm:"size:255" json:"base_url"`
 	Token         string    `gorm:"size:512" json:"-"` // AES-256-GCM sealed via oekit/pkg/secretx
+	Username      string    `gorm:"size:128" json:"username"`
+	Password      string    `gorm:"size:512" json:"-"` // optional AES-256-GCM sealed web password for /Action/login (Docker / VM)
 	Insecure      bool      `gorm:"default:true" json:"insecure"`
 	Timeout       int       `gorm:"default:30" json:"timeout"`
 	Status        int8      `gorm:"default:1" json:"status"` // 1=enabled, 0=disabled
@@ -52,12 +54,36 @@ func (r *Router) PlainToken() (string, error) {
 	return crypto.Decrypt(r.Token)
 }
 
+// SetPlainPassword encrypts and stores the optional web admin password used for /Action/login (Docker & VM).
+func (r *Router) SetPlainPassword(plain string) error {
+	plain = strings.TrimSpace(plain)
+	if plain == "" {
+		r.Password = ""
+		return nil
+	}
+	sealed, err := crypto.Encrypt(plain)
+	if err != nil {
+		return err
+	}
+	r.Password = sealed
+	return nil
+}
+
+// PlainPassword returns the decrypted optional web admin password.
+func (r *Router) PlainPassword() (string, error) {
+	if strings.TrimSpace(r.Password) == "" {
+		return "", nil
+	}
+	return crypto.Decrypt(r.Password)
+}
+
 type RouterResp struct {
 	ID            uint      `json:"id"`
 	Name          string    `json:"name"`
 	Mode          string    `json:"mode"`
 	AgentID       string    `json:"agent_id"`
 	BaseURL       string    `json:"base_url"`
+	Username      string    `json:"username"`
 	Insecure      bool      `json:"insecure"`
 	Timeout       int       `json:"timeout"`
 	Status        int8      `json:"status"`
@@ -67,6 +93,7 @@ type RouterResp struct {
 	LastSeenAt    time.Time `json:"last_seen_at"`
 	Comment       string    `json:"comment"`
 	HasToken      bool      `json:"has_token"`
+	HasPassword   bool      `json:"has_password"`
 	TokenMasked   string    `json:"token_masked"`
 	CreatedAt     time.Time `json:"created_at"`
 	UpdatedAt     time.Time `json:"updated_at"`
@@ -78,12 +105,14 @@ func (r *Router) ToResp() *RouterResp {
 		mode = RouterModeDirect
 	}
 	plain, _ := r.PlainToken()
+	pw, _ := r.PlainPassword()
 	return &RouterResp{
 		ID:            r.ID,
 		Name:          r.Name,
 		Mode:          mode,
 		AgentID:       r.AgentID,
 		BaseURL:       r.BaseURL,
+		Username:      r.Username,
 		Insecure:      r.Insecure,
 		Timeout:       r.Timeout,
 		Status:        r.Status,
@@ -93,6 +122,7 @@ func (r *Router) ToResp() *RouterResp {
 		LastSeenAt:    r.LastSeenAt,
 		Comment:       r.Comment,
 		HasToken:      plain != "",
+		HasPassword:   pw != "",
 		TokenMasked:   crypto.Mask(plain),
 		CreatedAt:     r.CreatedAt,
 		UpdatedAt:     r.UpdatedAt,

@@ -198,6 +198,8 @@ func loadRoutersFromDB() {
 			AgentID:  r.AgentID,
 			BaseURL:  r.BaseURL,
 			Token:    r.Token,
+			Username: r.Username,
+			Password: r.Password,
 			Insecure: r.Insecure,
 			Timeout:  r.Timeout,
 		})
@@ -513,6 +515,19 @@ func registerAllRoutes(h *server.Hertz) {
 	fw.PUT("/dnat", apihandler.EditDNAT)
 	fw.DELETE("/dnat/:id", apihandler.DeleteDNAT)
 
+	fw.GET("/stream-ipport", apihandler.ListStreamIPPort)
+	fw.POST("/stream-ipport", apihandler.AddStreamIPPort)
+	fw.PUT("/stream-ipport", apihandler.EditStreamIPPort)
+	fw.DELETE("/stream-ipport/:ids", apihandler.DeleteStreamIPPort)
+	fw.GET("/conn-limit", apihandler.ListConnLimit)
+	fw.POST("/conn-limit", apihandler.AddConnLimit)
+	fw.PUT("/conn-limit", apihandler.EditConnLimit)
+	fw.DELETE("/conn-limit/:id", apihandler.DeleteConnLimit)
+	fw.GET("/mac-rules", apihandler.ListMacRules)
+	fw.POST("/mac-rules", apihandler.AddMacRules)
+	fw.PUT("/mac-rules", apihandler.EditMacRules)
+	fw.DELETE("/mac-rules/:id", apihandler.DeleteMacRules)
+
 	// Managed DNAT + port conflict detection + quota ledger reconciliation
 	pm := v1.Group("/port-mappings")
 	pm.GET("", apihandler.GetPortMappingsManaged)
@@ -522,8 +537,10 @@ func registerAllRoutes(h *server.Hertz) {
 	pm.DELETE("/:id", apihandler.DeletePortMappingManaged)
 	pm.POST("/reconcile", apihandler.ReconcilePortMappingLedger)
 
-	// Native iKuai 4.0 Docker management (docker_server / container / image / network / compose)
+	// Native iKuai 4.0 Docker management (docker / docker_server / container / image / network / compose)
 	dkr := v1.Group("/docker")
+	dkr.GET("/status", apihandler.GetDockerPluginStatus)
+	dkr.POST("/install", apihandler.InstallDockerPlugin)
 	dkr.GET("/overview", apihandler.GetDockerOverview)
 	dkr.GET("/server", apihandler.GetDockerServerSettings)
 	dkr.PUT("/server", apihandler.SaveDockerServerSettings)
@@ -545,26 +562,25 @@ func registerAllRoutes(h *server.Hertz) {
 	dkr.POST("/networks", apihandler.CreateDockerNetwork)
 	dkr.DELETE("/networks/:id", apihandler.DeleteDockerNetwork)
 	dkr.GET("/compose", apihandler.ListDockerCompose)
+	dkr.GET("/compose/disks", apihandler.GetDockerComposeDisks)
+	dkr.POST("/compose", apihandler.CreateDockerCompose)
 	dkr.GET("/compose/:id", apihandler.GetDockerComposeDetails)
 	dkr.GET("/compose/:id/logs", apihandler.GetDockerComposeLogs)
 	dkr.POST("/compose/:id/:action", apihandler.DockerComposeAction)
-	fw.GET("/ip-group", apihandler.ListIPGroup)
-	fw.POST("/ip-group", apihandler.AddIPGroup)
-	fw.PUT("/ip-group", apihandler.EditIPGroup)
-	fw.DELETE("/ip-group/:ids", apihandler.DeleteIPGroup)
-	fw.GET("/ipv6-group", apihandler.ListIPv6Group)
-	fw.GET("/stream-ipport", apihandler.ListStreamIPPort)
-	fw.POST("/stream-ipport", apihandler.AddStreamIPPort)
-	fw.PUT("/stream-ipport", apihandler.EditStreamIPPort)
-	fw.DELETE("/stream-ipport/:ids", apihandler.DeleteStreamIPPort)
-	fw.GET("/conn-limit", apihandler.ListConnLimit)
-	fw.POST("/conn-limit", apihandler.AddConnLimit)
-	fw.PUT("/conn-limit", apihandler.EditConnLimit)
-	fw.DELETE("/conn-limit/:id", apihandler.DeleteConnLimit)
-	fw.GET("/mac-rules", apihandler.ListMacRules)
-	fw.POST("/mac-rules", apihandler.AddMacRules)
-	fw.PUT("/mac-rules", apihandler.EditMacRules)
-	fw.DELETE("/mac-rules/:id", apihandler.DeleteMacRules)
+
+	// Native iKuai 4.0 Virtual Machine (QEMU / KVM) management
+	vm := v1.Group("/vm")
+	vm.GET("", apihandler.ListVirtualMachines)
+	vm.POST("", apihandler.CreateVirtualMachine)
+	vm.GET("/resources", apihandler.GetVirtualMachineResources)
+	vm.GET("/check-env", apihandler.CheckVirtualMachineEnv)
+	vm.PUT("/:id", apihandler.UpdateVirtualMachine)
+	vm.DELETE("/:id", apihandler.DeleteVirtualMachine)
+	vm.POST("/:id/:action", apihandler.VirtualMachineAction)
+	vm.GET("/:id/snapshots", apihandler.ListVirtualMachineSnapshots)
+	vm.POST("/:id/snapshots", apihandler.VirtualMachineSnapshotAction)
+	vm.GET("/:id/logs", apihandler.GetVirtualMachineLogs)
+	vm.GET("/:id/console", apihandler.GetVirtualMachineConsoleInfo)
 
 	sec := v1.Group("/security")
 	sec.GET("/advanced", apihandler.GetSecurityAdvanced)

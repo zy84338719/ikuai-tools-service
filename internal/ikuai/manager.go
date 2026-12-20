@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	stderrors "errors"
 	"fmt"
+	"net/http"
 	"strings"
 	"sync"
 	"time"
@@ -60,12 +61,15 @@ func getAgentDispatcher() AgentDispatcher {
 
 // Manager wraps either a direct v4 SDK client or an Agent-backed router reference.
 type Manager struct {
-	name    string
-	mode    string // "direct" | "agent"
-	agentID string
-	client  *ikuaiapi.Client
-	api     *service.APIClient
-	breaker breaker.Breaker
+	name       string
+	mode       string // "direct" | "agent"
+	agentID    string
+	baseURL    string
+	token      string
+	client     *ikuaiapi.Client
+	api        *service.APIClient
+	webSession *webSession
+	breaker    breaker.Breaker
 }
 
 // Registry holds the set of managers, one per configured router.
@@ -81,10 +85,10 @@ func GetRegistry() *Registry { return globalRegistry }
 
 func Get() *Manager { return globalRegistry.Default() }
 
-// Init seeds the registry from the legacy single-router config block if token is set.
+// Init seeds the registry from the legacy single-router config block if token or web credentials are set.
 func Init(cfg *conf.IKuaiConfig) error {
-	if cfg.Token != "" {
-		m, err := buildDirectManager("default", cfg.BaseURL, cfg.Token, cfg.Insecure, cfg.Timeout)
+	if cfg.Token != "" || (cfg.BaseURL != "" && cfg.Username != "" && cfg.Password != "") {
+		m, err := buildDirectManager("default", cfg.BaseURL, cfg.Token, cfg.Username, cfg.Password, cfg.Insecure, cfg.Timeout)
 		if err != nil {
 			return fmt.Errorf("init default router: %w", err)
 		}
@@ -116,7 +120,7 @@ var OverviewCoalescer = cache.NewSingleFlightCache(cache.NewLocalCache[json.RawM
 	},
 }))
 
-func buildDirectManager(name, baseURL, token string, insecure bool, timeoutSec int) (*Manager, error) {
+func buildDirectManager(name, baseURL, token, username, password string, insecure bool, timeoutSec int) (*Manager, error) {
 	baseURL = strings.TrimSpace(baseURL)
 	// Guard against SSRF exotic literals while permitting LAN RFC1918 addresses.
 	if err := routerURLGuard.CheckURL(baseURL); err != nil {
@@ -126,13 +130,19 @@ func buildDirectManager(name, baseURL, token string, insecure bool, timeoutSec i
 	if timeout <= 0 {
 		timeout = 30 * time.Second
 	}
-	client, err := ikuaiapi.NewClient(baseURL,
-		ikuaiapi.WithToken(token),
-		ikuaiapi.WithTimeout(timeout),
-		ikuaiapi.WithInsecureSkipVerify(insecure),
+	var (
+		client *ikuaiapi.Client
+		err    error
 	)
-	if err != nil {
-		return nil, err
+	if strings.TrimSpace(token) != "" {
+		client, err = ikuaiapi.NewClient(baseURL,
+			ikuaiapi.WithToken(token),
+			ikuaiapi.WithTimeout(timeout),
+			ikuaiapi.WithInsecureSkipVerify(insecure),
+		)
+		if err != nil {
+			return nil, err
+		}
 	}
 	br := breaker.NewBreaker(
 		"ikuai:"+name,
@@ -141,11 +151,16 @@ func buildDirectManager(name, baseURL, token string, insecure bool, timeoutSec i
 		breaker.WithProbeTimeout(20*time.Second),
 	)
 	m := &Manager{
-		name:    name,
-		mode:    "direct",
-		client:  client,
-		api:     service.NewAPIClient(client),
-		breaker: br,
+		name:       name,
+		mode:       "direct",
+		baseURL:    baseURL,
+		token:      strings.TrimSpace(token),
+		client:     client,
+		webSession: newWebSession(baseURL, username, password, insecure, timeout),
+		breaker:    br,
+	}
+	if client != nil {
+		m.api = service.NewAPIClient(client)
 	}
 	return m, nil
 }
@@ -250,7 +265,20 @@ func (m *Manager) IsConnected() bool {
 		}
 		return d.IsAgentOnline(m.agentID)
 	}
-	return m.api != nil
+	return m.api != nil || (m.webSession != nil && m.webSession.username != "")
+}
+
+// BaseHost returns the router IP/hostname (used by VM VNC console hints).
+func (m *Manager) BaseHost() string {
+	if m == nil {
+		return ""
+	}
+	return baseHost(m.baseURL)
+}
+
+// HasWebCredentials reports whether web admin username/password are configured for /Action/login.
+func (m *Manager) HasWebCredentials() bool {
+	return m != nil && m.webSession != nil && m.webSession.username != "" && m.webSession.password != ""
 }
 
 func (m *Manager) Close() {
@@ -329,41 +357,61 @@ func (m *Manager) RawCall(
 	return out, nil
 }
 
-// ActionCall posts a legacy /Action/call RPC request (supports both Direct & Agent).
-func (m *Manager) ActionCall(ctx context.Context, funcName, action string, param any) (json.RawMessage, error) {
+// SessionActionCall invokes POST /Action/call (required for iKuai 4.0 Docker & QEMU Virtual Machine
+// modules). In direct mode it authenticates via POST /Action/login session cookies (with automatic
+// re-login on code=1008). In cross-network Agent mode it proxies through AgentDispatcher.CallRPC.
+func (m *Manager) SessionActionCall(ctx context.Context, funcName, action string, param any, dryRun bool) (json.RawMessage, error) {
 	if m == nil {
 		return nil, ErrNotConnected
 	}
-	var paramRaw json.RawMessage
-	if param != nil {
-		b, err := json.Marshal(param)
-		if err != nil {
-			return nil, fmt.Errorf("marshal param: %w", err)
-		}
-		paramRaw = b
+	if param == nil {
+		param = map[string]any{}
 	}
-	body := struct {
-		FuncName string          `json:"func_name"`
-		Action   string          `json:"action"`
-		Param    json.RawMessage `json:"param"`
-	}{FuncName: funcName, Action: action, Param: paramRaw}
-
-	raw, err := m.RawCall(ctx, "POST", "/Action/call", nil, body, false)
+	if m.mode == "agent" {
+		d := getAgentDispatcher()
+		if d == nil {
+			return nil, fmt.Errorf("agent hub not initialized")
+		}
+		return d.CallRPC(ctx, m.agentID, "POST", "/Action/call", nil, map[string]any{
+			"func_name": funcName,
+			"action":    action,
+			"param":     param,
+		}, 0, dryRun)
+	}
+	if dryRun {
+		b, _ := json.Marshal(map[string]any{
+			"dry_run":   true,
+			"mode":      "direct",
+			"path":      "/Action/call",
+			"func_name": funcName,
+			"action":    action,
+			"param":     param,
+		})
+		return b, nil
+	}
+	if m.webSession == nil {
+		return nil, ErrNotConnected
+	}
+	var (
+		raw    json.RawMessage
+		status int
+	)
+	err := m.breaker.Do(ctx, func() error {
+		var callErr error
+		raw, status, callErr = m.webSession.Call(ctx, m.token, funcName, action, param)
+		if callErr != nil && status == http.StatusNotFound {
+			// Never trip the router-wide circuit breaker for an unsupported endpoint (404).
+			return nil
+		}
+		return callErr
+	})
 	if err != nil {
 		return nil, err
 	}
-	var resp struct {
-		Result int             `json:"Result"`
-		ErrMSG string          `json:"ErrMsg"`
-		Data   json.RawMessage `json:"Data"`
+	if status == http.StatusNotFound {
+		return nil, &httpStatusError{status: http.StatusNotFound, msg: "router /Action/call endpoint returned 404"}
 	}
-	if err := json.Unmarshal(raw, &resp); err != nil {
-		return nil, fmt.Errorf("decode /Action/call response: %w", err)
-	}
-	if resp.Result != 30000 && resp.Result != 10000 {
-		return nil, fmt.Errorf("/Action/call %s/%s failed: Result=%d %s", funcName, action, resp.Result, resp.ErrMSG)
-	}
-	return resp.Data, nil
+	return raw, nil
 }
 
 // EnsureRouterByName resolves a manager by name.
@@ -382,6 +430,8 @@ type RouterSpec struct {
 	AgentID  string
 	BaseURL  string
 	Token    string
+	Username string
+	Password string
 	Insecure bool
 	Timeout  int
 }
@@ -391,7 +441,7 @@ func BuildFromRouter(s RouterSpec) (*Manager, error) {
 	if s.Mode == "agent" {
 		return BuildAgentManager(s.Name, s.AgentID), nil
 	}
-	return buildDirectManager(s.Name, s.BaseURL, s.Token, s.Insecure, s.Timeout)
+	return buildDirectManager(s.Name, s.BaseURL, s.Token, s.Username, s.Password, s.Insecure, s.Timeout)
 }
 
 func (r *Registry) LoadAll(specs []RouterSpec) {
@@ -400,12 +450,12 @@ func (r *Registry) LoadAll(specs []RouterSpec) {
 			r.Add(s.Name, BuildAgentManager(s.Name, s.AgentID))
 			continue
 		}
-		if s.Token == "" || s.BaseURL == "" {
+		if (s.Token == "" && (s.Username == "" || s.Password == "")) || s.BaseURL == "" {
 			continue
 		}
 		m, err := BuildFromRouter(s)
 		if err != nil {
-			logx.Warn("skip router on load", "name", s.Name, "err", err)
+			logx.Warn("skip router on load", "name", s.Name, logx.ErrKey, err)
 			continue
 		}
 		r.Add(s.Name, m)

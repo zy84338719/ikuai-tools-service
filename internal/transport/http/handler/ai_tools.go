@@ -207,7 +207,18 @@ func executeRawRouterTool(ctx context.Context, routerName, toolName, argsJSON st
 		if m == nil {
 			return "", toolfail.New(toolfail.ClassNotFound, "router_missing", fmt.Sprintf("router %q not found", routerName))
 		}
-		raw, err := m.RawCall(ctx, "GET", "/docker/containers", map[string]string{"limit": "100"}, nil, false)
+		raw, err := m.SessionActionCall(ctx, "docker_container", "show", map[string]any{"TYPE": "data"}, false)
+		if err != nil {
+			return "", err
+		}
+		return string(raw), nil
+
+	case "list_virtual_machines":
+		m := ikuai.GetRegistry().Get(routerName)
+		if m == nil {
+			return "", toolfail.New(toolfail.ClassNotFound, "router_missing", fmt.Sprintf("router %q not found", routerName))
+		}
+		raw, err := m.SessionActionCall(ctx, "qemu", "show", map[string]any{"TYPE": "total,data"}, false)
 		if err != nil {
 			return "", err
 		}

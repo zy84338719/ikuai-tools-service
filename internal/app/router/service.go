@@ -16,6 +16,8 @@ type CreateRouterReq struct {
 	AgentID  string `json:"agent_id"`
 	BaseURL  string `json:"base_url"`
 	Token    string `json:"token"`
+	Username string `json:"username"`
+	Password string `json:"password"`
 	Insecure *bool  `json:"insecure"`
 	Timeout  *int   `json:"timeout"`
 	Comment  string `json:"comment"`
@@ -25,7 +27,9 @@ type UpdateRouterReq struct {
 	Mode     string `json:"mode"`
 	AgentID  string `json:"agent_id"`
 	BaseURL  string `json:"base_url"`
-	Token    string `json:"token"` // empty = keep existing
+	Token    string `json:"token"`    // empty = keep existing
+	Username string `json:"username"`
+	Password string `json:"password"` // empty = keep existing
 	Insecure *bool  `json:"insecure"`
 	Timeout  *int   `json:"timeout"`
 	Status   *int8  `json:"status"`
@@ -78,15 +82,21 @@ func (s *Service) Create(ctx context.Context, req *CreateRouterReq) (*model.Rout
 	}
 
 	m := &model.Router{
-		Name:    name,
-		Mode:    mode,
-		AgentID: strings.TrimSpace(req.AgentID),
-		BaseURL: strings.TrimSpace(req.BaseURL),
-		Comment: req.Comment,
-		Status:  1,
+		Name:     name,
+		Mode:     mode,
+		AgentID:  strings.TrimSpace(req.AgentID),
+		BaseURL:  strings.TrimSpace(req.BaseURL),
+		Username: strings.TrimSpace(req.Username),
+		Comment:  req.Comment,
+		Status:   1,
 	}
 	if strings.TrimSpace(req.Token) != "" {
 		if err := m.SetPlainToken(req.Token); err != nil {
+			return nil, err
+		}
+	}
+	if strings.TrimSpace(req.Password) != "" {
+		if err := m.SetPlainPassword(req.Password); err != nil {
 			return nil, err
 		}
 	}
@@ -125,6 +135,14 @@ func (s *Service) Update(ctx context.Context, name string, req *UpdateRouterReq)
 	}
 	if strings.TrimSpace(req.Token) != "" {
 		if err := r.SetPlainToken(req.Token); err != nil {
+			return nil, err
+		}
+	}
+	if req.Username != "" {
+		r.Username = strings.TrimSpace(req.Username)
+	}
+	if strings.TrimSpace(req.Password) != "" {
+		if err := r.SetPlainPassword(req.Password); err != nil {
 			return nil, err
 		}
 	}
@@ -167,6 +185,9 @@ func (s *Service) AllForManager(ctx context.Context) ([]model.Router, error) {
 	for i := range rs {
 		if plain, err := rs[i].PlainToken(); err == nil {
 			rs[i].Token = plain
+		}
+		if pw, err := rs[i].PlainPassword(); err == nil {
+			rs[i].Password = pw
 		}
 	}
 	return rs, nil

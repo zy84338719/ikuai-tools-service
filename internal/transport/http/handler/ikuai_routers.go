@@ -104,6 +104,9 @@ func TestRouter(ctx context.Context, c *app.RequestContext) {
 	pctx, cancel := context.WithTimeout(ctx, 8*time.Second)
 	defer cancel()
 	_, err = m.RawCall(pctx, "GET", "/monitoring/system", nil, nil, false)
+	if err != nil && m.HasWebCredentials() {
+		_, err = m.SessionActionCall(pctx, "sysstat", "show", map[string]any{"TYPE": "cpu"}, false)
+	}
 	latency := time.Since(start).Milliseconds()
 	if err != nil {
 		resp.Success(c, map[string]any{
@@ -194,6 +197,8 @@ func registerRouter(ctx context.Context, name string) {
 			AgentID:  rs[i].AgentID,
 			BaseURL:  rs[i].BaseURL,
 			Token:    rs[i].Token,
+			Username: rs[i].Username,
+			Password: rs[i].Password,
 			Insecure: rs[i].Insecure,
 			Timeout:  rs[i].Timeout,
 		})
