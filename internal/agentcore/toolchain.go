@@ -192,7 +192,7 @@ func DefaultToolSpecs() map[string]ToolSpecMeta {
 				return nil
 			},
 		},
-		"wake_wol": {
+	"wake_wol": {
 			Name: "wake_wol", Description: "提议发送 Wake-on-LAN 魔术包唤醒指定设备（需用户确认）",
 			Parameters: schemaObj(map[string]any{
 				"device": strSchema("已登记的设备名称"),
@@ -229,6 +229,23 @@ func DefaultToolSpecs() map[string]ToolSpecMeta {
 			RiskLevel: "write", ResourceTag: "wan-link", RetrySafety: sideeffect.RetrySafetyUnsafe,
 		},
 	}
+}
+
+func resourceKeyFromArgs(routerID, tag string, rawArgs []byte) string {
+	base := routerID + "/" + tag
+	if len(rawArgs) == 0 {
+		return base
+	}
+	var m map[string]any
+	if json.Unmarshal(rawArgs, &m) != nil {
+		return base
+	}
+	for _, k := range []string{"mac", "ip_addr", "wan_port", "device", "interface_id"} {
+		if v := CleanStr(m[k]); v != "" {
+			return base + ":" + v
+		}
+	}
+	return base
 }
 
 // DefaultPolicy builds the iKuai toolgate/policy ruleset on top of policy.DefaultPolicy.
@@ -467,8 +484,8 @@ func (tc *ToolChain) RuntimeTools(routerID string, onProposeWrite func(ctx conte
 			Parameters:    spec.Parameters,
 			Safe:          safe,
 			NeedsApproval: needsApproval,
-			ResourceKey: func(_ context.Context, _ []byte) (string, error) {
-				return routerID + "/" + spec.ResourceTag, nil
+			ResourceKey: func(_ context.Context, rawArgs []byte) (string, error) {
+				return resourceKeyFromArgs(routerID, spec.ResourceTag, rawArgs), nil
 			},
 			Handler: func(ctx context.Context, args []byte) (string, error) {
 				meta := ExecMetaFrom(ctx)
