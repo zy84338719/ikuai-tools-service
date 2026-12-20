@@ -4,42 +4,30 @@ import (
 	"context"
 
 	"github.com/cloudwego/hertz/pkg/app"
-	"github.com/zy84338719/ikuai-tools-service/internal/pkg/resp"
 )
 
-// ── Monitoring: traffic / topology (read-only) ────────────────────────────────
+// ── Monitoring: traffic / topology / connections (Direct + Agent unified) ────
 
 func GetInterfacesTraffic(ctx context.Context, c *app.RequestContext) {
-	api := ikuaiAPI(c); if api == nil { return }
-	data, err := api.Monitoring().GetMonitoringInterfacesTraffic(ctx)
-	if err != nil { resp.InternalError(c, err.Error()); return }
-	resp.Success(c, data)
+	rawCall(ctx, c, "GET", "/monitoring/interfaces-traffic", queryParamsMap(c), nil)
 }
 
 func GetDownstream(ctx context.Context, c *app.RequestContext) {
-	api := ikuaiAPI(c); if api == nil { return }
-	data, err := api.Monitoring().GetMonitoringDownstream(ctx)
-	if err != nil { resp.InternalError(c, err.Error()); return }
-	resp.Success(c, data)
+	rawCall(ctx, c, "GET", "/monitoring/downstream", queryParamsMap(c), nil)
 }
 
 func GetSwitch(ctx context.Context, c *app.RequestContext) {
-	api := ikuaiAPI(c); if api == nil { return }
-	data, err := api.Monitoring().GetMonitoringSwitch(ctx)
-	if err != nil { resp.InternalError(c, err.Error()); return }
-	resp.Success(c, data)
+	rawCall(ctx, c, "GET", "/monitoring/switch", queryParamsMap(c), nil)
 }
 
 func GetAppTrafficSummary(ctx context.Context, c *app.RequestContext) {
-	api := ikuaiAPI(c); if api == nil { return }
-	data, err := api.Monitoring().GetMonitoringAppTrafficSummary(ctx)
-	if err != nil { resp.InternalError(c, err.Error()); return }
-	resp.Success(c, data)
+	rawCall(ctx, c, "GET", "/monitoring/app-traffic-summary", queryParamsMap(c), nil)
 }
 
 func GetClientsTrafficSummary(ctx context.Context, c *app.RequestContext) {
-	api := ikuaiAPI(c); if api == nil { return }
-	data, err := api.Monitoring().GetMonitoringClientsTrafficSummary(ctx)
-	if err != nil { resp.InternalError(c, err.Error()); return }
-	resp.Success(c, data)
+	rawCall(ctx, c, "GET", "/monitoring/clients-traffic-summary", queryParamsMap(c), nil)
+}
+
+func GetConnections(ctx context.Context, c *app.RequestContext) {
+	rawCall(ctx, c, "GET", "/monitoring/connections", queryParamsMap(c), nil)
 }

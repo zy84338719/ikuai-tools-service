@@ -2,154 +2,141 @@ package handler
 
 import (
 	"context"
-	"strconv"
 
 	"github.com/cloudwego/hertz/pkg/app"
 	"github.com/zy84338719/ikuai-tools-service/internal/pkg/resp"
 )
 
-// ── Network extras: DMZ / NAT / QoS(IP,MAC) / VLAN ────────────────────────────
-// All follow the same CRUD pattern. VLAN has no DELETE (PATCH only).
+// ── Network extras: DMZ / NAT / QoS(IP,MAC) / VLAN (Direct + Agent unified) ──
 
-// DMZ rules
 func ListDMZ(ctx context.Context, c *app.RequestContext) {
-	api := ikuaiAPI(c); if api == nil { return }
-	data, err := api.Network().ListNetworkDmzRules(ctx, nil)
-	if err != nil { resp.InternalError(c, err.Error()); return }
-	resp.Success(c, data)
+	rawCall(ctx, c, "GET", "/network/dmz/rules", queryParamsMap(c), nil)
 }
 func AddDMZ(ctx context.Context, c *app.RequestContext) {
 	var req map[string]any
-	if err := c.BindAndValidate(&req); err != nil { resp.BadRequest(c, err.Error()); return }
-	api := ikuaiAPI(c); if api == nil { return }
-	id, err := api.Network().CreateNetworkDmzRules(ctx, req)
-	if err != nil { resp.InternalError(c, err.Error()); return }
-	resp.Success(c, map[string]int64{"id": id})
+	if err := c.BindAndValidate(&req); err != nil {
+		resp.BadRequest(c, err.Error())
+		return
+	}
+	rawCall(ctx, c, "POST", "/network/dmz/rules", nil, req)
 }
 func EditDMZ(ctx context.Context, c *app.RequestContext) {
 	var req map[string]any
-	if err := c.BindAndValidate(&req); err != nil { resp.BadRequest(c, err.Error()); return }
-	api := ikuaiAPI(c); if api == nil { return }
-	if err := api.Network().UpdateNetworkDmzRules(ctx, req); err != nil { resp.InternalError(c, err.Error()); return }
-	resp.Success(c, nil)
+	if err := c.BindAndValidate(&req); err != nil {
+		resp.BadRequest(c, err.Error())
+		return
+	}
+	rawCall(ctx, c, "PUT", "/network/dmz/rules", nil, req)
 }
 func DeleteDMZ(ctx context.Context, c *app.RequestContext) {
-	id, err := strconv.ParseInt(string(c.Param("id")), 10, 64)
-	if err != nil { resp.BadRequest(c, "invalid id"); return }
-	api := ikuaiAPI(c); if api == nil { return }
-	if err := api.Network().DeleteNetworkDmzRules(ctx, id); err != nil { resp.InternalError(c, err.Error()); return }
-	resp.Success(c, nil)
+	id := string(c.Param("id"))
+	if id == "" {
+		resp.BadRequest(c, "invalid id")
+		return
+	}
+	rawCall(ctx, c, "DELETE", "/network/dmz/rules/"+id, nil, nil)
 }
 
-// NAT rules
 func ListNAT(ctx context.Context, c *app.RequestContext) {
-	api := ikuaiAPI(c); if api == nil { return }
-	data, err := api.Network().ListNetworkNatRules(ctx, nil)
-	if err != nil { resp.InternalError(c, err.Error()); return }
-	resp.Success(c, data)
+	rawCall(ctx, c, "GET", "/network/nat/rules", queryParamsMap(c), nil)
 }
 func AddNAT(ctx context.Context, c *app.RequestContext) {
 	var req map[string]any
-	if err := c.BindAndValidate(&req); err != nil { resp.BadRequest(c, err.Error()); return }
-	api := ikuaiAPI(c); if api == nil { return }
-	id, err := api.Network().CreateNetworkNatRules(ctx, req)
-	if err != nil { resp.InternalError(c, err.Error()); return }
-	resp.Success(c, map[string]int64{"id": id})
+	if err := c.BindAndValidate(&req); err != nil {
+		resp.BadRequest(c, err.Error())
+		return
+	}
+	rawCall(ctx, c, "POST", "/network/nat/rules", nil, req)
 }
 func EditNAT(ctx context.Context, c *app.RequestContext) {
 	var req map[string]any
-	if err := c.BindAndValidate(&req); err != nil { resp.BadRequest(c, err.Error()); return }
-	api := ikuaiAPI(c); if api == nil { return }
-	if err := api.Network().UpdateNetworkNatRules(ctx, req); err != nil { resp.InternalError(c, err.Error()); return }
-	resp.Success(c, nil)
+	if err := c.BindAndValidate(&req); err != nil {
+		resp.BadRequest(c, err.Error())
+		return
+	}
+	rawCall(ctx, c, "PUT", "/network/nat/rules", nil, req)
 }
 func DeleteNAT(ctx context.Context, c *app.RequestContext) {
-	id, err := strconv.ParseInt(string(c.Param("id")), 10, 64)
-	if err != nil { resp.BadRequest(c, "invalid id"); return }
-	api := ikuaiAPI(c); if api == nil { return }
-	if err := api.Network().DeleteNetworkNatRules(ctx, id); err != nil { resp.InternalError(c, err.Error()); return }
-	resp.Success(c, nil)
+	id := string(c.Param("id"))
+	if id == "" {
+		resp.BadRequest(c, "invalid id")
+		return
+	}
+	rawCall(ctx, c, "DELETE", "/network/nat/rules/"+id, nil, nil)
 }
 
-// QoS by IP
 func ListQosIP(ctx context.Context, c *app.RequestContext) {
-	api := ikuaiAPI(c); if api == nil { return }
-	data, err := api.Network().ListNetworkQosIp(ctx, nil)
-	if err != nil { resp.InternalError(c, err.Error()); return }
-	resp.Success(c, data)
+	rawCall(ctx, c, "GET", "/network/qos/ip", queryParamsMap(c), nil)
 }
 func AddQosIP(ctx context.Context, c *app.RequestContext) {
 	var req map[string]any
-	if err := c.BindAndValidate(&req); err != nil { resp.BadRequest(c, err.Error()); return }
-	api := ikuaiAPI(c); if api == nil { return }
-	id, err := api.Network().CreateNetworkQosIp(ctx, req)
-	if err != nil { resp.InternalError(c, err.Error()); return }
-	resp.Success(c, map[string]int64{"id": id})
+	if err := c.BindAndValidate(&req); err != nil {
+		resp.BadRequest(c, err.Error())
+		return
+	}
+	rawCall(ctx, c, "POST", "/network/qos/ip", nil, req)
 }
 func EditQosIP(ctx context.Context, c *app.RequestContext) {
 	var req map[string]any
-	if err := c.BindAndValidate(&req); err != nil { resp.BadRequest(c, err.Error()); return }
-	api := ikuaiAPI(c); if api == nil { return }
-	if err := api.Network().UpdateNetworkQosIp(ctx, req); err != nil { resp.InternalError(c, err.Error()); return }
-	resp.Success(c, nil)
+	if err := c.BindAndValidate(&req); err != nil {
+		resp.BadRequest(c, err.Error())
+		return
+	}
+	rawCall(ctx, c, "PUT", "/network/qos/ip", nil, req)
 }
 func DeleteQosIP(ctx context.Context, c *app.RequestContext) {
-	id, err := strconv.ParseInt(string(c.Param("id")), 10, 64)
-	if err != nil { resp.BadRequest(c, "invalid id"); return }
-	api := ikuaiAPI(c); if api == nil { return }
-	if err := api.Network().DeleteNetworkQosIp(ctx, id); err != nil { resp.InternalError(c, err.Error()); return }
-	resp.Success(c, nil)
+	id := string(c.Param("id"))
+	if id == "" {
+		resp.BadRequest(c, "invalid id")
+		return
+	}
+	rawCall(ctx, c, "DELETE", "/network/qos/ip/"+id, nil, nil)
 }
 
-// QoS by MAC
 func ListQosMac(ctx context.Context, c *app.RequestContext) {
-	api := ikuaiAPI(c); if api == nil { return }
-	data, err := api.Network().ListNetworkQosMac(ctx, nil)
-	if err != nil { resp.InternalError(c, err.Error()); return }
-	resp.Success(c, data)
+	rawCall(ctx, c, "GET", "/network/qos/mac", queryParamsMap(c), nil)
 }
 func AddQosMac(ctx context.Context, c *app.RequestContext) {
 	var req map[string]any
-	if err := c.BindAndValidate(&req); err != nil { resp.BadRequest(c, err.Error()); return }
-	api := ikuaiAPI(c); if api == nil { return }
-	id, err := api.Network().CreateNetworkQosMac(ctx, req)
-	if err != nil { resp.InternalError(c, err.Error()); return }
-	resp.Success(c, map[string]int64{"id": id})
+	if err := c.BindAndValidate(&req); err != nil {
+		resp.BadRequest(c, err.Error())
+		return
+	}
+	rawCall(ctx, c, "POST", "/network/qos/mac", nil, req)
 }
 func EditQosMac(ctx context.Context, c *app.RequestContext) {
 	var req map[string]any
-	if err := c.BindAndValidate(&req); err != nil { resp.BadRequest(c, err.Error()); return }
-	api := ikuaiAPI(c); if api == nil { return }
-	if err := api.Network().UpdateNetworkQosMac(ctx, req); err != nil { resp.InternalError(c, err.Error()); return }
-	resp.Success(c, nil)
+	if err := c.BindAndValidate(&req); err != nil {
+		resp.BadRequest(c, err.Error())
+		return
+	}
+	rawCall(ctx, c, "PUT", "/network/qos/mac", nil, req)
 }
 func DeleteQosMac(ctx context.Context, c *app.RequestContext) {
-	id, err := strconv.ParseInt(string(c.Param("id")), 10, 64)
-	if err != nil { resp.BadRequest(c, "invalid id"); return }
-	api := ikuaiAPI(c); if api == nil { return }
-	if err := api.Network().DeleteNetworkQosMac(ctx, id); err != nil { resp.InternalError(c, err.Error()); return }
-	resp.Success(c, nil)
+	id := string(c.Param("id"))
+	if id == "" {
+		resp.BadRequest(c, "invalid id")
+		return
+	}
+	rawCall(ctx, c, "DELETE", "/network/qos/mac/"+id, nil, nil)
 }
 
-// VLAN (list/add/edit; v4 has no DELETE, PATCH used to disable)
 func ListVLAN(ctx context.Context, c *app.RequestContext) {
-	api := ikuaiAPI(c); if api == nil { return }
-	data, err := api.Network().ListNetworkVlan(ctx, nil)
-	if err != nil { resp.InternalError(c, err.Error()); return }
-	resp.Success(c, data)
+	rawCall(ctx, c, "GET", "/network/vlan", queryParamsMap(c), nil)
 }
 func AddVLAN(ctx context.Context, c *app.RequestContext) {
 	var req map[string]any
-	if err := c.BindAndValidate(&req); err != nil { resp.BadRequest(c, err.Error()); return }
-	api := ikuaiAPI(c); if api == nil { return }
-	id, err := api.Network().CreateNetworkVlan(ctx, req)
-	if err != nil { resp.InternalError(c, err.Error()); return }
-	resp.Success(c, map[string]int64{"id": id})
+	if err := c.BindAndValidate(&req); err != nil {
+		resp.BadRequest(c, err.Error())
+		return
+	}
+	rawCall(ctx, c, "POST", "/network/vlan", nil, req)
 }
 func EditVLAN(ctx context.Context, c *app.RequestContext) {
 	var req map[string]any
-	if err := c.BindAndValidate(&req); err != nil { resp.BadRequest(c, err.Error()); return }
-	api := ikuaiAPI(c); if api == nil { return }
-	if err := api.Network().UpdateNetworkVlan(ctx, req); err != nil { resp.InternalError(c, err.Error()); return }
-	resp.Success(c, nil)
+	if err := c.BindAndValidate(&req); err != nil {
+		resp.BadRequest(c, err.Error())
+		return
+	}
+	rawCall(ctx, c, "PUT", "/network/vlan", nil, req)
 }

@@ -2,66 +2,38 @@ package handler
 
 import (
 	"context"
-	"strconv"
+	"encoding/json"
 
 	"github.com/cloudwego/hertz/pkg/app"
 	"github.com/zy84338719/ikuai-tools-service/internal/pkg/resp"
 )
 
-// ── WAN / LAN (interfaces group) ──────────────────────────────────────────────
+// ── WAN / LAN / Physical Interfaces (Direct + Agent unified via rawCall) ──────
 
 func ListWan(ctx context.Context, c *app.RequestContext) {
-	api := ikuaiAPI(c)
-	if api == nil {
-		return
-	}
-	data, err := api.Interfaces().GetInterfacesWanConfig(ctx)
-	if err != nil {
-		resp.InternalError(c, err.Error())
-		return
-	}
-	resp.Success(c, data)
+	rawCall(ctx, c, "GET", "/interfaces/wan-config", queryParamsMap(c), nil)
 }
 
 func ListLan(ctx context.Context, c *app.RequestContext) {
-	api := ikuaiAPI(c)
-	if api == nil {
-		return
-	}
-	data, err := api.Interfaces().GetInterfacesLanConfig(ctx)
-	if err != nil {
-		resp.InternalError(c, err.Error())
-		return
-	}
-	resp.Success(c, data)
+	rawCall(ctx, c, "GET", "/interfaces/lan-config", queryParamsMap(c), nil)
 }
 
-// ── DHCP (network group) ──────────────────────────────────────────────────────
+func ListPhysicalInterfaces(ctx context.Context, c *app.RequestContext) {
+	rawCall(ctx, c, "GET", "/interfaces/physical", queryParamsMap(c), nil)
+}
+
+// ── DHCP (IPv4 leases, IPv6 clients, Static bindings) ─────────────────────────
 
 func ListDHCPLeases(ctx context.Context, c *app.RequestContext) {
-	api := ikuaiAPI(c)
-	if api == nil {
-		return
-	}
-	data, err := api.Network().GetNetworkDhcpClients(ctx)
-	if err != nil {
-		resp.InternalError(c, err.Error())
-		return
-	}
-	resp.Success(c, data)
+	rawCall(ctx, c, "GET", "/network/dhcp/clients", queryParamsMap(c), nil)
+}
+
+func ListDHCPv6Clients(ctx context.Context, c *app.RequestContext) {
+	rawCall(ctx, c, "GET", "/network/dhcp6/clients", queryParamsMap(c), nil)
 }
 
 func ListDHCPStatic(ctx context.Context, c *app.RequestContext) {
-	api := ikuaiAPI(c)
-	if api == nil {
-		return
-	}
-	data, err := api.Network().ListNetworkDhcpStatic(ctx, nil)
-	if err != nil {
-		resp.InternalError(c, err.Error())
-		return
-	}
-	resp.Success(c, data)
+	rawCall(ctx, c, "GET", "/network/dhcp/static", queryParamsMap(c), nil)
 }
 
 func AddDHCPStatic(ctx context.Context, c *app.RequestContext) {
@@ -70,16 +42,22 @@ func AddDHCPStatic(ctx context.Context, c *app.RequestContext) {
 		resp.BadRequest(c, err.Error())
 		return
 	}
-	api := ikuaiAPI(c)
-	if api == nil {
+	m := managerFor(c)
+	if m == nil {
 		return
 	}
-	id, err := api.Network().CreateNetworkDhcpStatic(ctx, req)
+	raw, err := m.RawCall(ctx, "POST", "/network/dhcp/static", nil, req, isDryRun(c))
 	if err != nil {
-		resp.InternalError(c, err.Error())
+		handleRawError(c, err)
 		return
 	}
-	resp.Success(c, map[string]int64{"id": id})
+	if mp := unwrapMap(raw); mp != nil {
+		if id, ok := firstNumeric(mp, "rowid", "id"); ok {
+			resp.Success(c, map[string]any{"id": int64(id), "raw": mp})
+			return
+		}
+	}
+	writeRawJSON(c, raw)
 }
 
 func EditDHCPStatic(ctx context.Context, c *app.RequestContext) {
@@ -88,51 +66,22 @@ func EditDHCPStatic(ctx context.Context, c *app.RequestContext) {
 		resp.BadRequest(c, err.Error())
 		return
 	}
-	api := ikuaiAPI(c)
-	if api == nil {
-		return
-	}
-	if err := api.Network().UpdateNetworkDhcpStatic(ctx, req); err != nil {
-		resp.InternalError(c, err.Error())
-		return
-	}
-	resp.Success(c, nil)
+	rawCall(ctx, c, "PUT", "/network/dhcp/static", nil, req)
 }
 
-// DeleteDHCPStatic removes a DHCP static binding.
-// v4's dhcp-static endpoint has no DELETE verb, so we use PATCH to disable it.
 func DeleteDHCPStatic(ctx context.Context, c *app.RequestContext) {
-	id, err := strconv.ParseInt(string(c.Param("id")), 10, 64)
-	if err != nil {
+	id := string(c.Param("id"))
+	if id == "" {
 		resp.BadRequest(c, "invalid id")
 		return
 	}
-	api := ikuaiAPI(c)
-	if api == nil {
-		return
-	}
-	if err := api.Network().PatchNetworkDhcpStatic(ctx, map[string]any{"id": id, "enabled": "no"}); err != nil {
-		resp.InternalError(c, err.Error())
-		return
-	}
-	resp.Success(c, nil)
+	rawCall(ctx, c, "PATCH", "/network/dhcp/static", nil, map[string]any{"id": id, "enabled": "no"})
 }
 
-// ── DNS Static → network/dns/proxy/rules (v4) ─────────────────────────────────
-// v3 dns_static (/Action/call) is gone in v4; DNS static mappings use the
-// dns-proxy-rules endpoint (domain → dns_addr).
+// ── DNS Static → /network/dns/proxy/rules ─────────────────────────────────────
 
 func ListDNSStatic(ctx context.Context, c *app.RequestContext) {
-	api := ikuaiAPI(c)
-	if api == nil {
-		return
-	}
-	data, err := api.Network().ListNetworkDnsProxyRules(ctx, nil)
-	if err != nil {
-		resp.InternalError(c, err.Error())
-		return
-	}
-	resp.Success(c, data)
+	rawCall(ctx, c, "GET", "/network/dns/proxy/rules", queryParamsMap(c), nil)
 }
 
 func AddDNSStatic(ctx context.Context, c *app.RequestContext) {
@@ -141,16 +90,7 @@ func AddDNSStatic(ctx context.Context, c *app.RequestContext) {
 		resp.BadRequest(c, err.Error())
 		return
 	}
-	api := ikuaiAPI(c)
-	if api == nil {
-		return
-	}
-	id, err := api.Network().CreateNetworkDnsProxyRules(ctx, req)
-	if err != nil {
-		resp.InternalError(c, err.Error())
-		return
-	}
-	resp.Success(c, map[string]int64{"id": id})
+	rawCall(ctx, c, "POST", "/network/dns/proxy/rules", nil, req)
 }
 
 func EditDNSStatic(ctx context.Context, c *app.RequestContext) {
@@ -159,47 +99,22 @@ func EditDNSStatic(ctx context.Context, c *app.RequestContext) {
 		resp.BadRequest(c, err.Error())
 		return
 	}
-	api := ikuaiAPI(c)
-	if api == nil {
-		return
-	}
-	if err := api.Network().UpdateNetworkDnsProxyRules(ctx, req); err != nil {
-		resp.InternalError(c, err.Error())
-		return
-	}
-	resp.Success(c, nil)
+	rawCall(ctx, c, "PUT", "/network/dns/proxy/rules", nil, req)
 }
 
 func DeleteDNSStatic(ctx context.Context, c *app.RequestContext) {
-	id, err := strconv.ParseInt(string(c.Param("id")), 10, 64)
-	if err != nil {
+	id := string(c.Param("id"))
+	if id == "" {
 		resp.BadRequest(c, "invalid id")
 		return
 	}
-	api := ikuaiAPI(c)
-	if api == nil {
-		return
-	}
-	if err := api.Network().DeleteNetworkDnsProxyRules(ctx, id); err != nil {
-		resp.InternalError(c, err.Error())
-		return
-	}
-	resp.Success(c, nil)
+	rawCall(ctx, c, "DELETE", "/network/dns/proxy/rules/"+id, nil, nil)
 }
 
-// ── Route Static (routing group) ──────────────────────────────────────────────
+// ── Static Routes → /routing/static-routes ────────────────────────────────────
 
 func ListRouteStatic(ctx context.Context, c *app.RequestContext) {
-	api := ikuaiAPI(c)
-	if api == nil {
-		return
-	}
-	data, err := api.Routing().ListRoutingStaticRoutes(ctx, nil)
-	if err != nil {
-		resp.InternalError(c, err.Error())
-		return
-	}
-	resp.Success(c, data)
+	rawCall(ctx, c, "GET", "/routing/static-routes", queryParamsMap(c), nil)
 }
 
 func AddRouteStatic(ctx context.Context, c *app.RequestContext) {
@@ -208,16 +123,22 @@ func AddRouteStatic(ctx context.Context, c *app.RequestContext) {
 		resp.BadRequest(c, err.Error())
 		return
 	}
-	api := ikuaiAPI(c)
-	if api == nil {
+	m := managerFor(c)
+	if m == nil {
 		return
 	}
-	id, err := api.Routing().CreateRoutingStaticRoutes(ctx, req)
+	raw, err := m.RawCall(ctx, "POST", "/routing/static-routes", nil, req, isDryRun(c))
 	if err != nil {
-		resp.InternalError(c, err.Error())
+		handleRawError(c, err)
 		return
 	}
-	resp.Success(c, map[string]int64{"id": id})
+	if mp := unwrapMap(raw); mp != nil {
+		if id, ok := firstNumeric(mp, "rowid", "id"); ok {
+			resp.Success(c, map[string]any{"id": int64(id), "raw": json.RawMessage(raw)})
+			return
+		}
+	}
+	writeRawJSON(c, raw)
 }
 
 func EditRouteStatic(ctx context.Context, c *app.RequestContext) {
@@ -226,30 +147,14 @@ func EditRouteStatic(ctx context.Context, c *app.RequestContext) {
 		resp.BadRequest(c, err.Error())
 		return
 	}
-	api := ikuaiAPI(c)
-	if api == nil {
-		return
-	}
-	if err := api.Routing().UpdateRoutingStaticRoutes(ctx, req); err != nil {
-		resp.InternalError(c, err.Error())
-		return
-	}
-	resp.Success(c, nil)
+	rawCall(ctx, c, "PUT", "/routing/static-routes", nil, req)
 }
 
 func DeleteRouteStatic(ctx context.Context, c *app.RequestContext) {
-	id, err := strconv.ParseInt(string(c.Param("id")), 10, 64)
-	if err != nil {
+	id := string(c.Param("id"))
+	if id == "" {
 		resp.BadRequest(c, "invalid id")
 		return
 	}
-	api := ikuaiAPI(c)
-	if api == nil {
-		return
-	}
-	if err := api.Routing().DeleteRoutingStaticRoutes(ctx, id); err != nil {
-		resp.InternalError(c, err.Error())
-		return
-	}
-	resp.Success(c, nil)
+	rawCall(ctx, c, "DELETE", "/routing/static-routes/"+id, nil, nil)
 }

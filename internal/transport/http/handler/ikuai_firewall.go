@@ -27,16 +27,7 @@ type ipObjectEntry struct {
 }
 
 func ListCustomISP(ctx context.Context, c *app.RequestContext) {
-	api := ikuaiAPI(c)
-	if api == nil {
-		return
-	}
-	data, err := api.Objects().ListObjectsIpObjects(ctx, nil)
-	if err != nil {
-		resp.InternalError(c, err.Error())
-		return
-	}
-	resp.Success(c, data)
+	rawCall(ctx, c, "GET", "/ip-objects", queryParamsMap(c), nil)
 }
 
 type AddCustomISPReq struct {
@@ -55,59 +46,30 @@ func AddCustomISP(ctx context.Context, c *app.RequestContext) {
 		resp.BadRequest(c, "name and ip_group are required")
 		return
 	}
-	api := ikuaiAPI(c)
-	if api == nil {
-		return
-	}
 	entries := make([]ipObjectEntry, 0, len(req.IPGroup))
 	for _, ip := range req.IPGroup {
 		entries = append(entries, ipObjectEntry{IP: ip})
 	}
-	id, err := api.Objects().CreateObjectsIpObjects(ctx, map[string]any{
+	rawCall(ctx, c, "POST", "/ip-objects", nil, map[string]any{
 		"group_name":  req.Name,
 		"group_value": entries,
 		"comment":     req.Comment,
 	})
-	if err != nil {
-		resp.InternalError(c, err.Error())
-		return
-	}
-	resp.Success(c, map[string]int64{"id": id})
 }
 
 func DeleteCustomISP(ctx context.Context, c *app.RequestContext) {
-	ids, err := parseIDs(string(c.Param("ids")))
-	if err != nil {
-		resp.BadRequest(c, "invalid ids: "+err.Error())
+	id := firstIDFromParam(string(c.Param("ids")))
+	if id == "" {
+		resp.BadRequest(c, "invalid ids")
 		return
 	}
-	api := ikuaiAPI(c)
-	if api == nil {
-		return
-	}
-	// v4 ip-objects delete takes a single ?id=; loop the comma list.
-	for _, id := range ids {
-		if err := api.Objects().DeleteObjectsIpObjects(ctx, int64(id)); err != nil {
-			resp.InternalError(c, err.Error())
-			return
-		}
-	}
-	resp.Success(c, nil)
+	rawCall(ctx, c, "DELETE", "/ip-objects/"+id, nil, nil)
 }
 
 // ── Stream Domain → routing/domain-rules (v4) ─────────────────────────────────
 
 func ListStreamDomain(ctx context.Context, c *app.RequestContext) {
-	api := ikuaiAPI(c)
-	if api == nil {
-		return
-	}
-	data, err := api.Routing().ListRoutingDomainRules(ctx, nil)
-	if err != nil {
-		resp.InternalError(c, err.Error())
-		return
-	}
-	resp.Success(c, data)
+	rawCall(ctx, c, "GET", "/routing/domain-rules", queryParamsMap(c), nil)
 }
 
 type AddStreamDomainReq struct {
@@ -127,18 +89,11 @@ func AddStreamDomain(ctx context.Context, c *app.RequestContext) {
 		resp.BadRequest(c, "interface and domains are required")
 		return
 	}
-	api := ikuaiAPI(c)
-	if api == nil {
-		return
-	}
-	// v4 domain-rules field shape (verified on iKuai 4.0.303):
-	// interface is a single egress iface string; domain is {custom:[...],object:{}};
-	// prio defaults to 31; comment is required on update.
 	iface := req.Interface[0]
 	if req.Comment == "" {
 		req.Comment = "ikuai-tools"
 	}
-	id, err := api.Routing().CreateRoutingDomainRules(ctx, map[string]any{
+	rawCall(ctx, c, "POST", "/routing/domain-rules", nil, map[string]any{
 		"enabled":   "yes",
 		"tagname":   "ikb_" + iface,
 		"interface": iface,
@@ -148,168 +103,75 @@ func AddStreamDomain(ctx context.Context, c *app.RequestContext) {
 		"time":      "",
 		"comment":   req.Comment,
 	})
-	if err != nil {
-		resp.InternalError(c, err.Error())
-		return
-	}
-	resp.Success(c, map[string]int64{"id": id})
 }
 
 func DeleteStreamDomain(ctx context.Context, c *app.RequestContext) {
-	id, err := strconv.ParseInt(strings.TrimSpace(string(c.Param("ids"))), 10, 64)
-	if err != nil {
-		// The route passes comma-separated ids; v4 Delete takes one id, so take
-		// the first and loop is overkill for the UI's single-row delete.
-		first := strings.SplitN(string(c.Param("ids")), ",", 2)[0]
-		id, err = strconv.ParseInt(strings.TrimSpace(first), 10, 64)
-		if err != nil {
-			resp.BadRequest(c, "invalid ids")
-			return
-		}
-	}
-	api := ikuaiAPI(c)
-	if api == nil {
+	id := firstIDFromParam(string(c.Param("ids")))
+	if id == "" {
+		resp.BadRequest(c, "invalid ids")
 		return
 	}
-	if err := api.Routing().DeleteRoutingDomainRules(ctx, id); err != nil {
-		resp.InternalError(c, err.Error())
-		return
-	}
-	resp.Success(c, nil)
+	rawCall(ctx, c, "DELETE", "/routing/domain-rules/"+id, nil, nil)
 }
 
-// ── ACL (security group) ──────────────────────────────────────────────────────
+// ── ACL (security group, Direct + Agent unified) ──────────────────────────────
 
 func ListACL(ctx context.Context, c *app.RequestContext) {
-	api := ikuaiAPI(c)
-	if api == nil {
-		return
-	}
-	data, err := api.Security().ListSecurityAclRules(ctx, nil)
-	if err != nil {
-		resp.InternalError(c, err.Error())
-		return
-	}
-	resp.Success(c, data)
+	rawCall(ctx, c, "GET", "/security/acl-rules", queryParamsMap(c), nil)
 }
-
 func AddACL(ctx context.Context, c *app.RequestContext) {
 	var req map[string]any
 	if err := c.BindAndValidate(&req); err != nil {
 		resp.BadRequest(c, err.Error())
 		return
 	}
-	api := ikuaiAPI(c)
-	if api == nil {
-		return
-	}
-	id, err := api.Security().CreateSecurityAclRules(ctx, req)
-	if err != nil {
-		resp.InternalError(c, err.Error())
-		return
-	}
-	resp.Success(c, map[string]int64{"id": id})
+	rawCall(ctx, c, "POST", "/security/acl-rules", nil, req)
 }
-
 func EditACL(ctx context.Context, c *app.RequestContext) {
 	var req map[string]any
 	if err := c.BindAndValidate(&req); err != nil {
 		resp.BadRequest(c, err.Error())
 		return
 	}
-	api := ikuaiAPI(c)
-	if api == nil {
-		return
-	}
-	if err := api.Security().UpdateSecurityAclRules(ctx, req); err != nil {
-		resp.InternalError(c, err.Error())
-		return
-	}
-	resp.Success(c, nil)
+	rawCall(ctx, c, "PUT", "/security/acl-rules", nil, req)
 }
-
 func DeleteACL(ctx context.Context, c *app.RequestContext) {
-	id, err := strconv.ParseInt(string(c.Param("id")), 10, 64)
-	if err != nil {
+	id := string(c.Param("id"))
+	if id == "" {
 		resp.BadRequest(c, "invalid id")
 		return
 	}
-	api := ikuaiAPI(c)
-	if api == nil {
-		return
-	}
-	if err := api.Security().DeleteSecurityAclRules(ctx, id); err != nil {
-		resp.InternalError(c, err.Error())
-		return
-	}
-	resp.Success(c, nil)
+	rawCall(ctx, c, "DELETE", "/security/acl-rules/"+id, nil, nil)
 }
 
-// ── DNAT (network group) ──────────────────────────────────────────────────────
+// ── DNAT (network group, Direct + Agent unified) ──────────────────────────────
 
 func ListDNAT(ctx context.Context, c *app.RequestContext) {
-	api := ikuaiAPI(c)
-	if api == nil {
-		return
-	}
-	data, err := api.Network().ListNetworkDnatRules(ctx, nil)
-	if err != nil {
-		resp.InternalError(c, err.Error())
-		return
-	}
-	resp.Success(c, data)
+	rawCall(ctx, c, "GET", "/network/dnat/rules", queryParamsMap(c), nil)
 }
-
 func AddDNAT(ctx context.Context, c *app.RequestContext) {
 	var req map[string]any
 	if err := c.BindAndValidate(&req); err != nil {
 		resp.BadRequest(c, err.Error())
 		return
 	}
-	api := ikuaiAPI(c)
-	if api == nil {
-		return
-	}
-	id, err := api.Network().CreateNetworkDnatRules(ctx, req)
-	if err != nil {
-		resp.InternalError(c, err.Error())
-		return
-	}
-	resp.Success(c, map[string]int64{"id": id})
+	rawCall(ctx, c, "POST", "/network/dnat/rules", nil, req)
 }
-
 func EditDNAT(ctx context.Context, c *app.RequestContext) {
 	var req map[string]any
 	if err := c.BindAndValidate(&req); err != nil {
 		resp.BadRequest(c, err.Error())
 		return
 	}
-	api := ikuaiAPI(c)
-	if api == nil {
-		return
-	}
-	if err := api.Network().UpdateNetworkDnatRules(ctx, req); err != nil {
-		resp.InternalError(c, err.Error())
-		return
-	}
-	resp.Success(c, nil)
+	rawCall(ctx, c, "PUT", "/network/dnat/rules", nil, req)
 }
-
 func DeleteDNAT(ctx context.Context, c *app.RequestContext) {
-	id, err := strconv.ParseInt(string(c.Param("id")), 10, 64)
-	if err != nil {
+	id := string(c.Param("id"))
+	if id == "" {
 		resp.BadRequest(c, "invalid id")
 		return
 	}
-	api := ikuaiAPI(c)
-	if api == nil {
-		return
-	}
-	if err := api.Network().DeleteNetworkDnatRules(ctx, id); err != nil {
-		resp.InternalError(c, err.Error())
-		return
-	}
-	resp.Success(c, nil)
+	rawCall(ctx, c, "DELETE", "/network/dnat/rules/"+id, nil, nil)
 }
 
 // ── helpers ───────────────────────────────────────────────────────────────────

@@ -386,11 +386,28 @@ func registerAllRoutes(h *server.Hertz) {
 	v1.PATCH("/v4/*path", apihandler.ProxyV4Write)
 	v1.DELETE("/v4/*path", apihandler.ProxyV4Write)
 
-	// System
+	// System & Physical Interfaces
+	v1.GET("/interfaces/physical", apihandler.ListPhysicalInterfaces)
 	sys := v1.Group("/system")
 	sys.GET("/status", apihandler.GetSystemStatus)
 	sys.GET("/interfaces", apihandler.GetInterfaces)
 	sys.GET("/devices", apihandler.GetLanDevices)
+	sys.GET("/basic-config", apihandler.GetSystemBasicConfig)
+	sys.PUT("/basic-config", apihandler.UpdateSystemBasicConfig)
+	sys.GET("/alg", apihandler.GetSystemALG)
+	sys.PUT("/alg", apihandler.UpdateSystemALG)
+	sys.GET("/kernel-params", apihandler.GetSystemKernelParams)
+	sys.PUT("/kernel-params", apihandler.UpdateSystemKernelParams)
+	sys.GET("/backup-auto", apihandler.GetBackupAuto)
+	sys.PUT("/backup-auto", apihandler.UpdateBackupAuto)
+
+	adv := v1.Group("/advanced-service")
+	adv.GET("/ftp-config", apihandler.GetAdvancedServiceFTP)
+	adv.PUT("/ftp-config", apihandler.UpdateAdvancedServiceFTP)
+	adv.GET("/samba-config", apihandler.GetAdvancedServiceSamba)
+	adv.PUT("/samba-config", apihandler.UpdateAdvancedServiceSamba)
+	adv.GET("/snmpd-config", apihandler.GetAdvancedServiceSNMP)
+	adv.PUT("/snmpd-config", apihandler.UpdateAdvancedServiceSNMP)
 
 	// Clients full set
 	cl := v1.Group("/clients")
@@ -472,6 +489,12 @@ func registerAllRoutes(h *server.Hertz) {
 	fw.POST("/mac-rules", apihandler.AddMacRules)
 	fw.PUT("/mac-rules", apihandler.EditMacRules)
 	fw.DELETE("/mac-rules/:id", apihandler.DeleteMacRules)
+
+	sec := v1.Group("/security")
+	sec.GET("/advanced", apihandler.GetSecurityAdvanced)
+	sec.PUT("/advanced", apihandler.UpdateSecurityAdvanced)
+	sec.GET("/secondary-route", apihandler.GetSecuritySecondaryRoute)
+	sec.PUT("/secondary-route", apihandler.UpdateSecuritySecondaryRoute)
 	for _, pair := range []struct {
 		path             string
 		l, a, e, p, d    app.HandlerFunc
@@ -500,6 +523,8 @@ func registerAllRoutes(h *server.Hertz) {
 	net.GET("/wan", apihandler.ListWan)
 	net.GET("/lan", apihandler.ListLan)
 	net.GET("/dhcp/leases", apihandler.ListDHCPLeases)
+	net.GET("/dhcp/clients", apihandler.ListDHCPLeases)
+	net.GET("/dhcp6/clients", apihandler.ListDHCPv6Clients)
 	net.GET("/dhcp/static", apihandler.ListDHCPStatic)
 	net.POST("/dhcp/static", apihandler.AddDHCPStatic)
 	net.PUT("/dhcp/static", apihandler.EditDHCPStatic)
@@ -565,6 +590,7 @@ func registerAllRoutes(h *server.Hertz) {
 	mon.GET("/switch", apihandler.GetSwitch)
 	mon.GET("/app-traffic-summary", apihandler.GetAppTrafficSummary)
 	mon.GET("/clients-traffic-summary", apihandler.GetClientsTrafficSummary)
+	mon.GET("/connections", apihandler.GetConnections)
 
 	// VPN
 	vpn := v1.Group("/vpn")
@@ -576,6 +602,10 @@ func registerAllRoutes(h *server.Hertz) {
 	vpn.POST("/l2tp", apihandler.AddL2TPClient)
 	vpn.PUT("/l2tp", apihandler.EditL2TPClient)
 	vpn.DELETE("/l2tp/:id", apihandler.DeleteL2TPClient)
+	vpn.GET("/openvpn", apihandler.ListOpenVPNClients)
+	vpn.POST("/openvpn", apihandler.AddOpenVPNClient)
+	vpn.PUT("/openvpn", apihandler.EditOpenVPNClient)
+	vpn.DELETE("/openvpn/:id", apihandler.DeleteOpenVPNClient)
 
 	// Logs
 	logs := v1.Group("/log")
@@ -587,7 +617,9 @@ func registerAllRoutes(h *server.Hertz) {
 	logs.GET("/arp", apihandler.ListLogArp)
 	logs.GET("/ddns", apihandler.ListLogDdns)
 	logs.GET("/web-activity", apihandler.ListLogWebActivity)
+	logs.GET("/url-visits", apihandler.ListLogUrlVisits)
 	logs.GET("/wireless", apihandler.ListLogWireless)
+	logs.DELETE("/:type", apihandler.ClearLog)
 
 	// Ops & NAS
 	v1.GET("/ops/audit", apihandler.ListAuditLogs)

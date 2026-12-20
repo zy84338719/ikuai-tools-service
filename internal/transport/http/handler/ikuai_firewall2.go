@@ -2,38 +2,20 @@ package handler
 
 import (
 	"context"
-	"strconv"
+	"strings"
 
 	"github.com/cloudwego/hertz/pkg/app"
 	"github.com/zy84338719/ikuai-tools-service/internal/pkg/resp"
 )
 
-// ── IP Group (objects group, IPv4) ────────────────────────────────────────────
+// ── IP / IPv6 Group (Direct + Agent unified via rawCall) ──────────────────────
 
 func ListIPGroup(ctx context.Context, c *app.RequestContext) {
-	api := ikuaiAPI(c)
-	if api == nil {
-		return
-	}
-	data, err := api.Objects().ListObjectsIpObjects(ctx, nil)
-	if err != nil {
-		resp.InternalError(c, err.Error())
-		return
-	}
-	resp.Success(c, data)
+	rawCall(ctx, c, "GET", "/ip-objects", queryParamsMap(c), nil)
 }
 
 func ListIPv6Group(ctx context.Context, c *app.RequestContext) {
-	api := ikuaiAPI(c)
-	if api == nil {
-		return
-	}
-	data, err := api.Objects().ListObjectsIp6Objects(ctx, nil)
-	if err != nil {
-		resp.InternalError(c, err.Error())
-		return
-	}
-	resp.Success(c, data)
+	rawCall(ctx, c, "GET", "/ip6-objects", queryParamsMap(c), nil)
 }
 
 func AddIPGroup(ctx context.Context, c *app.RequestContext) {
@@ -46,16 +28,7 @@ func AddIPGroup(ctx context.Context, c *app.RequestContext) {
 		resp.BadRequest(c, "group_name is required")
 		return
 	}
-	api := ikuaiAPI(c)
-	if api == nil {
-		return
-	}
-	id, err := api.Objects().CreateObjectsIpObjects(ctx, req)
-	if err != nil {
-		resp.InternalError(c, err.Error())
-		return
-	}
-	resp.Success(c, map[string]int64{"id": id})
+	rawCall(ctx, c, "POST", "/ip-objects", nil, req)
 }
 
 func EditIPGroup(ctx context.Context, c *app.RequestContext) {
@@ -64,52 +37,22 @@ func EditIPGroup(ctx context.Context, c *app.RequestContext) {
 		resp.BadRequest(c, err.Error())
 		return
 	}
-	api := ikuaiAPI(c)
-	if api == nil {
-		return
-	}
-	if err := api.Objects().UpdateObjectsIpObjects(ctx, req); err != nil {
-		resp.InternalError(c, err.Error())
-		return
-	}
-	resp.Success(c, nil)
+	rawCall(ctx, c, "PUT", "/ip-objects", nil, req)
 }
 
 func DeleteIPGroup(ctx context.Context, c *app.RequestContext) {
-	ids, err := parseIDs(string(c.Param("ids")))
-	if err != nil {
-		resp.BadRequest(c, "invalid ids: "+err.Error())
+	id := firstIDFromParam(string(c.Param("ids")))
+	if id == "" {
+		resp.BadRequest(c, "invalid ids")
 		return
 	}
-	api := ikuaiAPI(c)
-	if api == nil {
-		return
-	}
-	// v4 Delete takes a single id; loop over the comma-separated list.
-	for _, id := range ids {
-		if err := api.Objects().DeleteObjectsIpObjects(ctx, int64(id)); err != nil {
-			resp.InternalError(c, err.Error())
-			return
-		}
-	}
-	resp.Success(c, nil)
+	rawCall(ctx, c, "DELETE", "/ip-objects/"+id, nil, nil)
 }
 
-// ── Stream IP Port → routing/five-tuple-rules (v4) ────────────────────────────
-// The v3 stream_ipport (/Action/call) is gone in v4; the v4 equivalent is the
-// five-tuple rule (src/dst IP+port+protocol).
+// ── Five-Tuple Stream Rules → /routing/five-tuple-rules ───────────────────────
 
 func ListStreamIPPort(ctx context.Context, c *app.RequestContext) {
-	api := ikuaiAPI(c)
-	if api == nil {
-		return
-	}
-	data, err := api.Routing().ListRoutingFiveTupleRules(ctx, nil)
-	if err != nil {
-		resp.InternalError(c, err.Error())
-		return
-	}
-	resp.Success(c, data)
+	rawCall(ctx, c, "GET", "/routing/five-tuple-rules", queryParamsMap(c), nil)
 }
 
 func AddStreamIPPort(ctx context.Context, c *app.RequestContext) {
@@ -121,16 +64,7 @@ func AddStreamIPPort(ctx context.Context, c *app.RequestContext) {
 	if req["enabled"] == nil {
 		req["enabled"] = "yes"
 	}
-	api := ikuaiAPI(c)
-	if api == nil {
-		return
-	}
-	id, err := api.Routing().CreateRoutingFiveTupleRules(ctx, req)
-	if err != nil {
-		resp.InternalError(c, err.Error())
-		return
-	}
-	resp.Success(c, map[string]int64{"id": id})
+	rawCall(ctx, c, "POST", "/routing/five-tuple-rules", nil, req)
 }
 
 func EditStreamIPPort(ctx context.Context, c *app.RequestContext) {
@@ -139,49 +73,22 @@ func EditStreamIPPort(ctx context.Context, c *app.RequestContext) {
 		resp.BadRequest(c, err.Error())
 		return
 	}
-	api := ikuaiAPI(c)
-	if api == nil {
-		return
-	}
-	if err := api.Routing().UpdateRoutingFiveTupleRules(ctx, req); err != nil {
-		resp.InternalError(c, err.Error())
-		return
-	}
-	resp.Success(c, nil)
+	rawCall(ctx, c, "PUT", "/routing/five-tuple-rules", nil, req)
 }
 
 func DeleteStreamIPPort(ctx context.Context, c *app.RequestContext) {
-	ids, err := parseIDs(string(c.Param("ids")))
-	if err != nil {
-		resp.BadRequest(c, "invalid ids: "+err.Error())
+	id := firstIDFromParam(string(c.Param("ids")))
+	if id == "" {
+		resp.BadRequest(c, "invalid ids")
 		return
 	}
-	api := ikuaiAPI(c)
-	if api == nil {
-		return
-	}
-	for _, id := range ids {
-		if err := api.Routing().DeleteRoutingFiveTupleRules(ctx, int64(id)); err != nil {
-			resp.InternalError(c, err.Error())
-			return
-		}
-	}
-	resp.Success(c, nil)
+	rawCall(ctx, c, "DELETE", "/routing/five-tuple-rules/"+id, nil, nil)
 }
 
-// ── Conn Limit → security/peerconn/rules (v4) ─────────────────────────────────
+// ── Conn Limit → /security/peerconn/rules ─────────────────────────────────────
 
 func ListConnLimit(ctx context.Context, c *app.RequestContext) {
-	api := ikuaiAPI(c)
-	if api == nil {
-		return
-	}
-	data, err := api.Security().ListSecurityPeerconnRules(ctx, nil)
-	if err != nil {
-		resp.InternalError(c, err.Error())
-		return
-	}
-	resp.Success(c, data)
+	rawCall(ctx, c, "GET", "/security/peerconn/rules", queryParamsMap(c), nil)
 }
 
 func AddConnLimit(ctx context.Context, c *app.RequestContext) {
@@ -190,16 +97,7 @@ func AddConnLimit(ctx context.Context, c *app.RequestContext) {
 		resp.BadRequest(c, err.Error())
 		return
 	}
-	api := ikuaiAPI(c)
-	if api == nil {
-		return
-	}
-	id, err := api.Security().CreateSecurityPeerconnRules(ctx, req)
-	if err != nil {
-		resp.InternalError(c, err.Error())
-		return
-	}
-	resp.Success(c, map[string]int64{"id": id})
+	rawCall(ctx, c, "POST", "/security/peerconn/rules", nil, req)
 }
 
 func EditConnLimit(ctx context.Context, c *app.RequestContext) {
@@ -208,30 +106,22 @@ func EditConnLimit(ctx context.Context, c *app.RequestContext) {
 		resp.BadRequest(c, err.Error())
 		return
 	}
-	api := ikuaiAPI(c)
-	if api == nil {
-		return
-	}
-	if err := api.Security().UpdateSecurityPeerconnRules(ctx, req); err != nil {
-		resp.InternalError(c, err.Error())
-		return
-	}
-	resp.Success(c, nil)
+	rawCall(ctx, c, "PUT", "/security/peerconn/rules", nil, req)
 }
 
 func DeleteConnLimit(ctx context.Context, c *app.RequestContext) {
-	id, err := strconv.ParseInt(string(c.Param("id")), 10, 64)
-	if err != nil {
+	id := string(c.Param("id"))
+	if id == "" {
 		resp.BadRequest(c, "invalid id")
 		return
 	}
-	api := ikuaiAPI(c)
-	if api == nil {
-		return
+	rawCall(ctx, c, "DELETE", "/security/peerconn/rules/"+id, nil, nil)
+}
+
+func firstIDFromParam(raw string) string {
+	parts := strings.Split(strings.TrimSpace(raw), ",")
+	if len(parts) == 0 {
+		return ""
 	}
-	if err := api.Security().DeleteSecurityPeerconnRules(ctx, id); err != nil {
-		resp.InternalError(c, err.Error())
-		return
-	}
-	resp.Success(c, nil)
+	return strings.TrimSpace(parts[0])
 }
