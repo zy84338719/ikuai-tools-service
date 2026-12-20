@@ -48,24 +48,60 @@ type PendingAction struct {
 
 var (
 	agentCoreOnce sync.Once
+	agentEngine   *agentcore.AgentEngine
 	agentToolCh   *agentcore.ToolChain
 	agentEffStore *agentcore.EffectStore
 	agentRunner   *sideeffect.Runner
 	agentGate     *commitgate.Guard
 )
 
-func initAgentCore() {
+// InitAgentEngine boots the goagent-runtime backed AgentEngine with durable SQLite WAL
+// storage (runtime sessions/checkpoints + SOP workflow DAGs + control plane) and registers
+// the real router tool executor.
+func InitAgentEngine(dataDir string) error {
+	var initErr error
 	agentCoreOnce.Do(func() {
+		var rtDB, wfDB, ctrlFile string
+		if strings.TrimSpace(dataDir) != "" && dataDir != ":memory:" {
+			rtDB = dataDir + "/agent-runtime.db"
+			wfDB = dataDir + "/agent-workflow.db"
+			ctrlFile = dataDir + "/agent-control.json"
+		}
+		eng, err := agentcore.NewAgentEngine(agentcore.EngineOptions{
+			RuntimeSQLitePath:  rtDB,
+			WorkflowSQLitePath: wfDB,
+			ControlFilePath:    ctrlFile,
+			ToolExecutor:       executeRawRouterTool,
+		})
+		if err != nil {
+			initErr = err
+			logx.Error("init AgentEngine failed", logx.ErrKey, err)
+			return
+		}
+		agentEngine = eng
+		agentToolCh = eng.ToolChain()
 		agentEffStore = agentcore.NewEffectStore(db.GetDB())
 		agentRunner = agentcore.NewRunner(agentEffStore, 20*time.Second)
 		agentGate = agentcore.NewCommitGuard()
-		ch, err := agentcore.NewToolChain(nil, executeRawRouterTool)
-		if err != nil {
-			logx.Error("init agentcore ToolChain failed", "err", err)
-			return
-		}
-		agentToolCh = ch
 	})
+	return initErr
+}
+
+func initAgentCore() {
+	_ = InitAgentEngine("")
+}
+
+func getAgentEngine() *agentcore.AgentEngine {
+	initAgentCore()
+	return agentEngine
+}
+
+// CloseAgentEngine flushes and releases goagent-runtime SQLite/workflow handles on shutdown.
+func CloseAgentEngine() error {
+	if agentEngine != nil {
+		return agentEngine.Close()
+	}
+	return nil
 }
 
 func getAgentToolChain() *agentcore.ToolChain {
@@ -115,69 +151,10 @@ func pendingActionFromRow(r *model.AIPendingAction) PendingAction {
 	}
 }
 
-// aiToolDefinitions returns the OpenAI-compatible tool schema exposed to the AI assistant.
-func aiToolDefinitions() []map[string]any {
-	fn := func(name, desc string, props map[string]any, required []string) map[string]any {
-		p := map[string]any{
-			"type":       "object",
-			"properties": props,
-		}
-		if len(required) > 0 {
-			p["required"] = required
-		}
-		return map[string]any{
-			"type": "function",
-			"function": map[string]any{
-				"name":        name,
-				"description": desc,
-				"parameters":  p,
-			},
-		}
-	}
-	strProp := func(desc string) map[string]any { return map[string]any{"type": "string", "description": desc} }
-	intProp := func(desc string) map[string]any { return map[string]any{"type": "integer", "description": desc} }
-
-	return []map[string]any{
-		fn("get_overview", "获取当前路由器的实时总览（CPU/内存/连接数/在线终端统计/接口速率）", map[string]any{}, nil),
-		fn("list_online_clients", "查询当前在线 IPv4 终端列表（IP、MAC、主机名、上下行流量、连接数）", map[string]any{
-			"limit": intProp("返回条数，默认 50"),
-		}, nil),
-		fn("list_port_mappings", "查询当前路由器的 DNAT 端口映射规则列表", map[string]any{}, nil),
-		fn("list_docker_containers", "查询路由器上运行的 Docker 容器列表与运行状态", map[string]any{}, nil),
-		fn("list_wol_devices", "查询已录入的远程开机 (WOL) 设备列表", map[string]any{}, nil),
-		fn("get_health_score", "获取路由器综合健康分、WAN 链路质量与异常体检项", map[string]any{}, nil),
-
-		fn("block_client", "提议封禁指定 MAC 地址的终端（需用户确认后才会下发到路由器）", map[string]any{
-			"mac":     strProp("终端 MAC 地址，例如 aa:bb:cc:dd:ee:ff"),
-			"minutes": intProp("封禁时长（分钟），0 表示永久封禁，默认 60"),
-			"reason":  strProp("封禁原因说明"),
-		}, []string{"mac"}),
-		fn("unblock_client", "提议解封指定 MAC 地址的终端（需用户确认）", map[string]any{
-			"mac": strProp("终端 MAC 地址"),
-		}, []string{"mac"}),
-		fn("kick_client", "提议将在线终端踢下线（需用户确认）", map[string]any{
-			"ip_addr": strProp("终端 IP 地址"),
-			"mac":     strProp("终端 MAC 地址（可选）"),
-		}, []string{"ip_addr"}),
-		fn("wake_wol", "提议发送 Wake-on-LAN 魔术包唤醒指定设备（需用户确认）", map[string]any{
-			"device": strProp("已登记的设备名称"),
-			"mac":    strProp("目标设备 MAC 地址（如果未传 device 则必填）"),
-		}, nil),
-		fn("create_port_mapping", "提议新增一条 DNAT 端口映射规则（需用户确认）", map[string]any{
-			"wan_port": strProp("外部端口，例如 8080"),
-			"lan_addr": strProp("内网目标 IP，例如 10.10.30.29"),
-			"lan_port": strProp("内网目标端口，例如 80"),
-			"protocol": strProp("协议：tcp | udp | tcp+udp，默认 tcp+udp"),
-			"comment":  strProp("备注说明"),
-		}, []string{"wan_port", "lan_addr", "lan_port"}),
-		fn("reconnect_wan", "提议重拨指定 WAN 接口（需用户确认）", map[string]any{
-			"interface_id": intProp("WAN 接口 ID，默认 1"),
-		}, nil),
-	}
-}
-
+// isWriteAITool reports whether the named tool is classified as a mutating write tool
+// by the single-source ToolChain registry.
 func isWriteAITool(name string) bool {
-	spec, ok := agentcore.DefaultToolSpecs()[name]
+	spec, ok := getAgentToolChain().Spec(name)
 	return ok && spec.RiskLevel == "write"
 }
 
@@ -781,5 +758,54 @@ func ListAgentWorkflows(ctx context.Context, c *app.RequestContext) {
 	resp.Success(c, map[string]any{
 		"workflows": catalog,
 		"runs":      runs,
+	})
+}
+
+// GetAgentTrace returns the hierarchical goagent-runtime/trace projection
+// (Session → Run → Turn → ToolCall / Step → Attempt + 9-question Answer + Token Usage).
+func GetAgentTrace(ctx context.Context, c *app.RequestContext) {
+	sid := strings.TrimSpace(string(c.Query("session_id")))
+	if sid == "" {
+		resp.BadRequest(c, "session_id is required")
+		return
+	}
+	runID := strings.TrimSpace(string(c.Query("run_id")))
+	eng := getAgentEngine()
+	if eng == nil {
+		resp.InternalError(c, "agent engine not initialized")
+		return
+	}
+	resp.Success(c, eng.TraceSnapshot(sid, runID))
+}
+
+// SteerAgentSession enqueues a runtime steering instruction for an active chat session
+// via goagent-runtime/control.
+func SteerAgentSession(ctx context.Context, c *app.RequestContext) {
+	sid := strings.TrimSpace(string(c.Param("id")))
+	var req struct {
+		Content   string `json:"content"`
+		CommandID string `json:"command_id"`
+	}
+	if err := c.BindAndValidate(&req); err != nil || sid == "" || strings.TrimSpace(req.Content) == "" {
+		resp.BadRequest(c, "session id and content are required")
+		return
+	}
+	eng := getAgentEngine()
+	if eng == nil {
+		resp.InternalError(c, "agent engine not initialized")
+		return
+	}
+	cmdID := strings.TrimSpace(req.CommandID)
+	if cmdID == "" {
+		cmdID = "steer_" + uuid.NewString()[:12]
+	}
+	if err := eng.Steer(ctx, sid, cmdID, strings.TrimSpace(req.Content)); err != nil {
+		resp.BadRequest(c, err.Error())
+		return
+	}
+	resp.Success(c, map[string]any{
+		"session_id": sid,
+		"command_id": cmdID,
+		"status":     "queued",
 	})
 }

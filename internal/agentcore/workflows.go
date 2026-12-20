@@ -5,11 +5,16 @@ import (
 	"encoding/json"
 	"fmt"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/google/uuid"
 	"github.com/oagentkit/guardx/fence"
 	"github.com/oagentkit/guardx/invoke"
+	"github.com/oekit/concurrency/async"
+	"github.com/oekit/logx"
+	"github.com/yi-nology/goagent-kernel/protocol"
+	"github.com/yi-nology/goagent-runtime/workflow"
 	"github.com/zy84338719/ikuai-tools-service/internal/repo/db"
 	"github.com/zy84338719/ikuai-tools-service/internal/repo/db/model"
 )
@@ -26,18 +31,20 @@ type WorkflowStepEvent struct {
 	Summary    string `json:"summary,omitempty"`
 }
 
-// WorkflowDef defines a Go-orchestrated diagnostic SOP ("编排是代码，LLM 只做单环节").
+// WorkflowDef defines a Go-orchestrated diagnostic SOP ("编排是代码，LLM 只做单环节")
+// compiled into a real goagent-runtime/workflow.Graph (ScriptNode DAG + AgentNode synthesis).
 type WorkflowDef struct {
-	ID          string `json:"id"`
-	Title       string `json:"title"`
-	Description string `json:"description"`
-	NeedsTarget bool   `json:"needs_target"`
-	TargetHint  string `json:"target_hint,omitempty"`
-	Steps       []WorkflowStepDef `json:"steps"`
-	SynthesisPrompt string `json:"-"`
+	ID              string            `json:"id"`
+	Title           string            `json:"title"`
+	Description     string            `json:"description"`
+	NeedsTarget     bool              `json:"needs_target"`
+	TargetHint      string            `json:"target_hint,omitempty"`
+	Steps           []WorkflowStepDef `json:"steps"`
+	SynthesisPrompt string            `json:"-"`
 }
 
 type WorkflowStepDef struct {
+	ID       string
 	Name     string
 	ToolName string
 	ArgsJSON func(target string) string
@@ -54,19 +61,19 @@ func AllWorkflows() []WorkflowDef {
 			NeedsTarget: false,
 			Steps: []WorkflowStepDef{
 				{
-					Name: "采集路由器实时负载与连接数", ToolName: "get_overview",
+					ID: "overview", Name: "采集路由器实时负载与连接数", ToolName: "get_overview",
 					ArgsJSON: func(string) string { return "{}" },
 				},
 				{
-					Name: "巡检 WAN 链路质量与体检分", ToolName: "get_health_score",
+					ID: "health", Name: "巡检 WAN 链路质量与体检分", ToolName: "get_health_score",
 					ArgsJSON: func(string) string { return "{}" },
 				},
 				{
-					Name: "拉取在线终端流量排行", ToolName: "list_online_clients",
+					ID: "clients", Name: "拉取在线终端流量排行", ToolName: "list_online_clients",
 					ArgsJSON: func(string) string { return `{"limit":30}` },
 				},
 				{
-					Name: "检查现有端口映射暴露面", ToolName: "list_port_mappings",
+					ID: "dnat", Name: "检查现有端口映射暴露面", ToolName: "list_port_mappings",
 					ArgsJSON: func(string) string { return "{}" },
 				},
 			},
@@ -80,13 +87,13 @@ func AllWorkflows() []WorkflowDef {
 			TargetHint:  "输入目标 IP、MAC 或主机名（可选）",
 			Steps: []WorkflowStepDef{
 				{
-					Name: "检索在线/离线终端与上下线事件", ToolName: "probe_client",
+					ID: "client", Name: "检索在线/离线终端与上下线事件", ToolName: "probe_client",
 				},
 				{
-					Name: "核查终端关联 QoS 限速与 MAC 规则", ToolName: "probe_client_policy",
+					ID: "policy", Name: "核查终端关联 QoS 限速与 MAC 规则", ToolName: "probe_client_policy",
 				},
 				{
-					Name: "核查定时封禁台账与 WOL 名录", ToolName: "list_wol_devices",
+					ID: "wol", Name: "核查定时封禁台账与 WOL 名录", ToolName: "list_wol_devices",
 				},
 			},
 			SynthesisPrompt: "请基于以上终端排障采集结果，给出：\n1. **目标终端画像**（IP/MAC/接口/连接数/速率/最近状态）\n2. **断网或卡顿根因判定**（逐条排查：IP/租约、QoS 限速、MAC 过滤、定时封禁、上游链路）\n3. **恢复建议**（如需解封/唤醒/调整限速，请调用提议工具生成确认卡片）。",
@@ -98,11 +105,11 @@ func AllWorkflows() []WorkflowDef {
 			NeedsTarget: false,
 			Steps: []WorkflowStepDef{
 				{
-					Name: "采集全部 DNAT 端口映射规则", ToolName: "list_port_mappings",
+					ID: "port_mappings", Name: "采集全部 DNAT 端口映射规则", ToolName: "list_port_mappings",
 					ArgsJSON: func(string) string { return "{}" },
 				},
 				{
-					Name: "探测 DMZ / ACL / MAC 过滤安全态势", ToolName: "probe_security_posture",
+					ID: "security_posture", Name: "探测 DMZ / ACL / MAC 过滤安全态势", ToolName: "probe_security_posture",
 				},
 			},
 			SynthesisPrompt: "请基于以上端口映射与安全边界数据，输出：\n1. **端口冲突与台账不一致项**\n2. **公网暴露面评估**（DMZ、全端口/高危端口如 22/3389/445/6379、停用规则）\n3. **安全加固建议**（如需新增 ACL 或封禁风险源，请调用提议工具）。",
@@ -120,19 +127,160 @@ func FindWorkflow(id string) (*WorkflowDef, bool) {
 	return nil, false
 }
 
-// RunWorkflow executes a deterministic SOP pipeline in Go, checkpointing every
-// step to SQLite AIWorkflowRun, streaming live step events, and returning the
-// fenced evidence bundle + synthesis prompt for the LLM.
-func RunWorkflow(
-	ctx context.Context,
+// BuildSOPGraph compiles a WorkflowDef into a real goagent-runtime/workflow.Graph
+// with deterministic ScriptNode probes (bounded retry + PolicySkip on non-fatal probe errors)
+// feeding a downstream AgentNode("synthesis").
+func BuildSOPGraph(
 	wf WorkflowDef,
 	routerID, sessionID, target string,
 	tc *ToolChain,
 	probeFn func(ctx context.Context, routerID, toolName, target string) (string, error),
+	onStepDone func(idx int, step WorkflowStepDef, out string, durMs int64, err error),
+	synthesisFn workflow.AgentFunc,
+) (*workflow.Graph, error) {
+	nodes := make([]workflow.Node, 0, len(wf.Steps)+1)
+	stepIDs := make([]string, 0, len(wf.Steps))
+	for i, step := range wf.Steps {
+		idx := i
+		step := step
+		nodeID := step.ID
+		if nodeID == "" {
+			nodeID = fmt.Sprintf("step_%d", idx+1)
+		}
+		stepIDs = append(stepIDs, nodeID)
+		stepExecutor := func(ctx context.Context, _ workflow.Input) (workflow.Values, error) {
+			if idx > 0 {
+				select {
+				case <-ctx.Done():
+					return nil, ctx.Err()
+				case <-time.After(100 * time.Millisecond):
+				}
+			}
+			stepStart := time.Now()
+			var out string
+			var stepErr error
+			if step.ArgsJSON != nil && tc != nil {
+				callCtx := WithExecMeta(ctx, &ExecutionContext{
+					CallID:    fmt.Sprintf("sop_%s_%s_%s", wf.ID, nodeID, uuid.NewString()[:6]),
+					SessionID: sessionID,
+					RouterID:  routerID,
+					Caller:    "sop_workflow",
+				})
+				res, _, callErr := tc.Do(callCtx, invoke.Call{
+					Server: routerID,
+					Name:   step.ToolName,
+					Args:   step.ArgsJSON(target),
+					Caller: "sop_workflow",
+				})
+				if callErr != nil {
+					stepErr = callErr
+				} else {
+					out = res.Text
+				}
+			} else if step.Probe != nil {
+				out, stepErr = step.Probe(ctx, routerID, target)
+			} else if probeFn != nil {
+				out, stepErr = probeFn(ctx, routerID, step.ToolName, target)
+			}
+
+			durMs := time.Since(stepStart).Milliseconds()
+			if onStepDone != nil {
+				onStepDone(idx, step, out, durMs, stepErr)
+			}
+			if stepErr != nil {
+				return workflow.Values{
+					"evidence": workflow.String(fmt.Sprintf("采集失败: %v", stepErr)),
+					"ok":       workflow.Bool(false),
+				}, stepErr
+			}
+			return workflow.Values{
+				"evidence": workflow.String(out),
+				"ok":       workflow.Bool(true),
+			}, nil
+		}
+		nodes = append(nodes, workflow.ScriptNode(
+			nodeID,
+			stepExecutor,
+			workflow.WithLabel(step.Name),
+			workflow.WithMaxAttempts(2),
+			workflow.WithErrorPolicy(workflow.PolicySkip),
+		))
+	}
+
+	if synthesisFn == nil {
+		synthesisFn = func(_ context.Context, prompt string) (string, error) {
+			return prompt, nil
+		}
+	}
+	promptFn := func(_ context.Context, in workflow.Input) (string, error) {
+		return FormatSOPEvidenceFromMap(wf, routerID, target, map[string]workflow.Values{
+			"__merged__": in.Values,
+		}), nil
+	}
+	stepInputs := make(map[string]workflow.Binding, len(stepIDs))
+	for _, id := range stepIDs {
+		stepInputs[id] = workflow.BindOptional(id, "evidence")
+	}
+	nodes = append(nodes, workflow.AgentNode(
+		"synthesis",
+		promptFn,
+		synthesisFn,
+		workflow.WithDependsOn(stepIDs...),
+		workflow.WithInputs(stepInputs),
+		workflow.WithLabel("AI 诊断综合报告"),
+	))
+	return workflow.NewGraph(nodes...)
+}
+
+// FormatSOPEvidenceFromMap builds the fenced evidence prompt from upstream workflow node outputs.
+func FormatSOPEvidenceFromMap(wf WorkflowDef, routerID, target string, outputs map[string]workflow.Values) string {
+	blocks := make([]string, 0, len(wf.Steps))
+	merged := outputs["__merged__"]
+	for i, step := range wf.Steps {
+		nodeID := step.ID
+		if nodeID == "" {
+			nodeID = fmt.Sprintf("step_%d", i+1)
+		}
+		raw := "step skipped"
+		if nv, ok := outputs[nodeID]; ok {
+			if v, ok2 := nv["evidence"]; ok2 {
+				if s, err := v.AsString(); err == nil && s != "" {
+					raw = s
+				}
+			}
+		} else if v, ok := merged[nodeID]; ok {
+			if s, err := v.AsString(); err == nil && s != "" {
+				raw = s
+			}
+		} else if v, ok := merged[nodeID+".evidence"]; ok {
+			if s, err := v.AsString(); err == nil && s != "" {
+				raw = s
+			}
+		}
+		fencedBlock, _ := fence.Data(fmt.Sprintf("sop_%s_step_%d_%s", wf.ID, i+1, step.ToolName), raw)
+		blocks = append(blocks, fencedBlock)
+	}
+	return fmt.Sprintf("SOP【%s (%s)】确定性采集结果（目标路由器：%s，目标参数：%s）：\n\n%s\n\n%s",
+		wf.Title, wf.ID, routerID, defaultIfEmpty(target, "无"), strings.Join(blocks, "\n\n"), wf.SynthesisPrompt)
+}
+
+// RunWorkflow executes a deterministic SOP DAG via goagent-runtime/workflow
+// (checkpointed into WorkflowFacade, ownership-serialized via RunOwner,
+// streamed live via eventbus subscription, and summarized into AIWorkflowRun).
+func RunWorkflow(
+	ctx context.Context,
+	engine *AgentEngine,
+	wf WorkflowDef,
+	routerID, sessionID, target string,
+	probeFn func(ctx context.Context, routerID, toolName, target string) (string, error),
 	emitStep func(WorkflowStepEvent),
-) (runID string, evidenceText string, err error) {
+) (runID string, evidenceText string, finalText string, err error) {
 	runID = "wfr_" + strings.ReplaceAll(uuid.NewString(), "-", "")[:14]
 	start := time.Now()
+
+	if engine == nil || engine.Workflow() == nil {
+		return runID, "", "", fmt.Errorf("agent workflow runtime not initialized")
+	}
 
 	runRow := &model.AIWorkflowRun{
 		RunID:         runID,
@@ -147,97 +295,148 @@ func RunWorkflow(
 		_ = gdb.WithContext(ctx).Create(runRow).Error
 	}
 
-	var evidenceBlocks []string
-	stepsLog := make([]map[string]any, 0, len(wf.Steps))
-	execMeta := &ExecutionContext{
-		CallID:    "wf_" + runID,
-		SessionID: sessionID,
-		RouterID:  routerID,
-		Caller:    "sop_workflow",
-	}
+	var (
+		mu       sync.Mutex
+		stepsLog = make([]map[string]any, 0, len(wf.Steps))
+		startMap = map[string]time.Time{}
+	)
 
-	for i, step := range wf.Steps {
-		if ctx.Err() != nil {
-			finalizeWorkflowRun(runID, "aborted", stepsLog, "", start)
-			return runID, "", ctx.Err()
-		}
-		if i > 0 {
-			// Respectful pacing between router probes to avoid triggering iKuai v4 token rate-limits.
-			select {
-			case <-ctx.Done():
-				finalizeWorkflowRun(runID, "aborted", stepsLog, "", start)
-				return runID, "", ctx.Err()
-			case <-time.After(120 * time.Millisecond):
+	stepByNodeID := func(nodeID string) (int, WorkflowStepDef, bool) {
+		for i, s := range wf.Steps {
+			id := s.ID
+			if id == "" {
+				id = fmt.Sprintf("step_%d", i+1)
+			}
+			if id == nodeID {
+				return i, s, true
 			}
 		}
-		if emitStep != nil {
-			emitStep(WorkflowStepEvent{
-				RunID: runID, WorkflowID: wf.ID, StepIndex: i + 1,
-				StepName: step.Name, ToolName: step.ToolName, Status: "running",
-			})
-		}
-
-		stepStart := time.Now()
-		var out string
-		var stepErr error
-
-		if step.ArgsJSON != nil {
-			callCtx := WithExecMeta(ctx, &ExecutionContext{
-				CallID:    fmt.Sprintf("%s_s%d", runID, i+1),
-				SessionID: sessionID,
-				RouterID:  routerID,
-				Caller:    "sop_workflow",
-			})
-			res, _, callErr := tc.Do(callCtx, invoke.Call{Server: routerID, Name: step.ToolName, Args: step.ArgsJSON(target)})
-			if callErr != nil {
-				stepErr = callErr
-			} else {
-				out = res.Text
-			}
-		} else if step.Probe != nil {
-			out, stepErr = step.Probe(ctx, routerID, target)
-		} else if probeFn != nil {
-			out, stepErr = probeFn(ctx, routerID, step.ToolName, target)
-		}
-
-		// Carry forward any prompt-injection neutralizations into step log.
-		durMs := time.Since(stepStart).Milliseconds()
-		stepStatus := "completed"
-		summary := "已完成"
-		if stepErr != nil {
-			stepStatus = "failed"
-			summary = stepErr.Error()
-			out = fmt.Sprintf("采集失败: %v", stepErr)
-		} else if execMeta.NeutralizedInjections > 0 {
-			summary = fmt.Sprintf("已完成（已中和 %d 处注入特征）", execMeta.NeutralizedInjections)
-		}
-
-		stepsLog = append(stepsLog, map[string]any{
-			"index":       i + 1,
-			"name":        step.Name,
-			"tool":        step.ToolName,
-			"status":      stepStatus,
-			"duration_ms": durMs,
-			"summary":     summary,
-		})
-		// Checkpoint progress to SQLite after every step ("续跑而非重放").
-		checkpointWorkflowSteps(runID, stepsLog)
-
-		if emitStep != nil {
-			emitStep(WorkflowStepEvent{
-				RunID: runID, WorkflowID: wf.ID, StepIndex: i + 1,
-				StepName: step.Name, ToolName: step.ToolName,
-				Status: stepStatus, DurationMs: durMs, Summary: summary,
-			})
-		}
-
-		fencedBlock, _ := fence.Data(fmt.Sprintf("sop_%s_step_%d_%s", wf.ID, i+1, step.ToolName), out)
-		evidenceBlocks = append(evidenceBlocks, fencedBlock)
+		return -1, WorkflowStepDef{}, false
 	}
 
-	evidenceText = fmt.Sprintf("SOP【%s】确定性采集结果（目标路由器：%s，目标参数：%s）：\n\n%s\n\n%s",
-		wf.Title, routerID, defaultIfEmpty(target, "无"), strings.Join(evidenceBlocks, "\n\n"), wf.SynthesisPrompt)
-	return runID, evidenceText, nil
+	bus := engine.Workflow().Bus()
+	subCtx, cancelSub := context.WithCancel(context.Background())
+	eventsCh, unsub := bus.Subscribe(subCtx)
+	subDone := make(chan struct{})
+	async.GoSafe(func() {
+		defer close(subDone)
+		for ev := range eventsCh {
+			if ev.SessionID != runID || emitStep == nil {
+				continue
+			}
+			nodeID, _ := ev.Payload["node_id"].(string)
+			if nodeID == "" || nodeID == "synthesis" {
+				continue
+			}
+			idx, stepDef, ok := stepByNodeID(nodeID)
+			if !ok {
+				continue
+			}
+			switch ev.Type {
+			case workflow.EventStepStarted:
+				mu.Lock()
+				startMap[nodeID] = time.Now()
+				mu.Unlock()
+				emitStep(WorkflowStepEvent{
+					RunID: runID, WorkflowID: wf.ID, StepIndex: idx + 1,
+					StepName: stepDef.Name, ToolName: stepDef.ToolName, Status: "running",
+				})
+			case workflow.EventStepFinished:
+				stStr, _ := ev.Payload["status"].(string)
+				errMsg, _ := ev.Payload["error"].(string)
+				mu.Lock()
+				t0 := startMap[nodeID]
+				mu.Unlock()
+				durMs := time.Since(t0).Milliseconds()
+				uiStatus := "completed"
+				summary := "已完成"
+				if stStr == "failed" {
+					uiStatus = "failed"
+					summary = errMsg
+				}
+				emitStep(WorkflowStepEvent{
+					RunID: runID, WorkflowID: wf.ID, StepIndex: idx + 1,
+					StepName: stepDef.Name, ToolName: stepDef.ToolName,
+					Status: uiStatus, DurationMs: durMs, Summary: summary,
+				})
+			}
+		}
+	})
+	defer func() {
+		unsub()
+		cancelSub()
+		<-subDone
+	}()
+
+	graph, err := BuildSOPGraph(
+		wf, routerID, sessionID, strings.TrimSpace(target), engine.ToolChain(), probeFn,
+		func(idx int, step WorkflowStepDef, _ string, durMs int64, stepErr error) {
+			st := "completed"
+			sum := "已完成"
+			if stepErr != nil {
+				st = "failed"
+				sum = stepErr.Error()
+			}
+			mu.Lock()
+			stepsLog = append(stepsLog, map[string]any{
+				"index": idx + 1, "name": step.Name, "tool": step.ToolName,
+				"status": st, "duration_ms": durMs, "summary": sum,
+			})
+			b, _ := json.Marshal(stepsLog)
+			mu.Unlock()
+			if gdb := db.GetDB(); gdb != nil {
+				_ = gdb.WithContext(ctx).Model(&model.AIWorkflowRun{}).Where("run_id = ?", runID).Update("steps_json", string(b)).Error
+			}
+		},
+		func(_ context.Context, prompt string) (string, error) {
+			evidenceText = prompt
+			return prompt, nil
+		},
+	)
+	if err != nil {
+		finalizeWorkflowRun(runID, "failed", stepsLog, "", start)
+		return runID, "", "", err
+	}
+
+	app, err := engine.Workflow().Bind(graph)
+	if err != nil {
+		finalizeWorkflowRun(runID, "failed", stepsLog, "", start)
+		return runID, "", "", err
+	}
+
+	verRef := app.Engine().VersionRef()
+	res, runErr := app.Run(ctx, runID, workflow.Values{
+		"router_id": workflow.String(routerID),
+		"target":    workflow.String(strings.TrimSpace(target)),
+	})
+	if runErr != nil {
+		finalizeWorkflowRun(runID, "aborted", stepsLog, "", start)
+		return runID, "", "", runErr
+	}
+	if v, ok := res.Output("synthesis", "final"); ok {
+		if s, sErr := v.AsString(); sErr == nil {
+			finalText = s
+		}
+	}
+	if evidenceText == "" {
+		evidenceText = FormatSOPEvidenceFromMap(wf, routerID, strings.TrimSpace(target), res.Outputs)
+	}
+	logx.Info("sop workflow completed",
+		"run_id", runID, "workflow", wf.ID, "version_digest", verRef.Digest, "status", res.Status)
+	return runID, evidenceText, finalText, nil
+}
+
+// ParseDiagnosticReport parses an untrusted LLM diagnostic JSON response using
+// goagent-kernel/protocol.ParseLLMReport (5-level fault-tolerant extraction + engine
+// field stripping + ordinal confidence clamping) and validates evidence references.
+func ParseDiagnosticReport(raw string) (*protocol.Report, []string, error) {
+	rep, err := protocol.ParseLLMReport(raw)
+	if err != nil {
+		return nil, nil, err
+	}
+	protocol.AssignEvidenceIDs(rep)
+	warnings := protocol.CheckEvidenceRefs(rep)
+	return rep, warnings, nil
 }
 
 func defaultIfEmpty(s, fallback string) string {
@@ -245,15 +444,6 @@ func defaultIfEmpty(s, fallback string) string {
 		return fallback
 	}
 	return strings.TrimSpace(s)
-}
-
-func checkpointWorkflowSteps(runID string, stepsLog []map[string]any) {
-	gdb := db.GetDB()
-	if gdb == nil {
-		return
-	}
-	b, _ := json.Marshal(stepsLog)
-	_ = gdb.Model(&model.AIWorkflowRun{}).Where("run_id = ?", runID).Update("steps_json", string(b)).Error
 }
 
 func finalizeWorkflowRun(runID, status string, stepsLog []map[string]any, summaryMD string, start time.Time) {

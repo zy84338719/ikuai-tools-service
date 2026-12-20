@@ -1,5 +1,9 @@
 package errors
 
+import (
+	pkgerrors "github.com/oekit/pkg/errors"
+)
+
 const (
 	CodeSuccess            = 0
 	CodeBadRequest         = 1001
@@ -24,29 +28,16 @@ var codeMessages = map[int]string{
 	CodeTooManyRequests:    "too many requests",
 }
 
-type AppError struct {
-	Code    int
-	Message string
-	Cause   error
-}
-
-func (e *AppError) Error() string {
-	if e.Cause != nil {
-		return e.Message + ": " + e.Cause.Error()
-	}
-	return e.Message
-}
-
-func (e *AppError) Unwrap() error {
-	return e.Cause
-}
+// AppError aliases oekit/pkg/errors.BizError so the entire process shares a single
+// authoritative BizError carrier compatible with oekit/middleware.Fail and errors.AsBizError.
+type AppError = pkgerrors.BizError
 
 func New(code int, message string) *AppError {
-	return &AppError{Code: code, Message: message}
+	return pkgerrors.NewBizError(code, message)
 }
 
 func Wrap(code int, message string, cause error) *AppError {
-	return &AppError{Code: code, Message: message, Cause: cause}
+	return pkgerrors.WrapBizError(code, message, cause)
 }
 
 func GetMessage(code int) string {
@@ -60,52 +51,66 @@ func BadRequest(message string) *AppError {
 	if message == "" {
 		message = GetMessage(CodeBadRequest)
 	}
-	return New(CodeBadRequest, message)
+	return pkgerrors.NewBizErrorWithStatus(CodeBadRequest, 400, message)
 }
 
 func Unauthorized(message string) *AppError {
 	if message == "" {
 		message = GetMessage(CodeUnauthorized)
 	}
-	return New(CodeUnauthorized, message)
+	return pkgerrors.NewBizErrorWithStatus(CodeUnauthorized, 401, message)
 }
 
 func Forbidden(message string) *AppError {
 	if message == "" {
 		message = GetMessage(CodeForbidden)
 	}
-	return New(CodeForbidden, message)
+	return pkgerrors.NewBizErrorWithStatus(CodeForbidden, 403, message)
 }
 
 func NotFound(message string) *AppError {
 	if message == "" {
 		message = GetMessage(CodeNotFound)
 	}
-	return New(CodeNotFound, message)
+	return pkgerrors.NewBizErrorWithStatus(CodeNotFound, 404, message)
 }
 
 func Conflict(message string) *AppError {
 	if message == "" {
 		message = GetMessage(CodeConflict)
 	}
-	return New(CodeConflict, message)
+	return pkgerrors.NewBizErrorWithStatus(CodeConflict, 409, message)
 }
 
 func InternalError(message string) *AppError {
 	if message == "" {
 		message = GetMessage(CodeInternalError)
 	}
-	return New(CodeInternalError, message)
+	return pkgerrors.NewBizErrorWithStatus(CodeInternalError, 500, message)
+}
+
+func ServiceUnavailable(message string) *AppError {
+	if message == "" {
+		message = GetMessage(CodeServiceUnavailable)
+	}
+	return pkgerrors.NewBizErrorWithStatus(CodeServiceUnavailable, 503, message)
+}
+
+func TooManyRequests(message string) *AppError {
+	if message == "" {
+		message = GetMessage(CodeTooManyRequests)
+	}
+	return pkgerrors.NewBizErrorWithStatus(CodeTooManyRequests, 429, message)
 }
 
 func IsAppError(err error) bool {
-	_, ok := err.(*AppError)
+	_, ok := pkgerrors.AsBizError(err)
 	return ok
 }
 
 func GetErrorCode(err error) int {
-	if appErr, ok := err.(*AppError); ok {
-		return appErr.Code
+	if biz, ok := pkgerrors.AsBizError(err); ok {
+		return biz.BizCode
 	}
 	return CodeInternalError
 }

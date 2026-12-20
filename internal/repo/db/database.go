@@ -6,7 +6,6 @@ import (
 	"path/filepath"
 	"time"
 
-	"github.com/glebarez/sqlite"
 	"github.com/oekit/logx"
 	"github.com/zy84338719/ikuai-tools-service/internal/conf"
 	"github.com/zy84338719/ikuai-tools-service/internal/repo/db/model"
@@ -41,7 +40,7 @@ func Init(cfg *conf.DatabaseConfig) error {
 		if dsn != ":memory:" {
 			dsn = dsn + "?_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)&_pragma=foreign_keys(1)"
 		}
-		dialector = sqlite.Open(dsn)
+		dialector = OpenSQLite(dsn)
 	default:
 		return fmt.Errorf("unsupported database driver: %s", cfg.Driver)
 	}

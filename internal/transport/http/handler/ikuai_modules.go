@@ -16,11 +16,10 @@ import (
 
 	"github.com/cloudwego/hertz/pkg/app"
 	"github.com/google/uuid"
-	"github.com/oagentkit/guardx/fence"
 	"github.com/oagentkit/guardx/invoke"
-	"github.com/oagentkit/guardx/toolfail"
 	"github.com/oagentkit/promptx/sysprompt"
 	"github.com/oekit/logx"
+	rtchat "github.com/yi-nology/goagent-runtime/chat"
 	"github.com/zy84338719/ikuai-api/service"
 	"github.com/zy84338719/ikuai-tools-service/internal/agentcore"
 	"github.com/zy84338719/ikuai-tools-service/internal/ikuai"
@@ -55,6 +54,13 @@ func buildOverviewPayload(ctx context.Context, m *ikuai.Manager) ([]byte, error)
 			if err := gdb.Where("router_name = ?", m.Name()).Order("collected_at DESC").First(&latest).Error; err == nil {
 				return assembleOverviewFromSample(m, &latest)
 			}
+		}
+	}
+
+	// Coalesce concurrent Direct-mode overview requests via oekit/pkg/cache SingleFlightCache.
+	if !m.IsAgent() && m.Name() != "" {
+		if cached, cerr := ikuai.OverviewCoalescer.Get(ctx, m.Name()); cerr == nil && cached != nil && len(*cached) > 0 {
+			return *cached, nil
 		}
 	}
 
@@ -141,7 +147,12 @@ func assembleOverviewFromSample(m *ikuai.Manager, s *model.TelemetrySample) ([]b
 		"homepage":        parseJSONAny(s.HomepageJSON),
 		"health_score":    parseJSONAny(s.HealthScoreJSON),
 	}
-	return json.Marshal(payload)
+	b, err := json.Marshal(payload)
+	if err == nil && !m.IsAgent() && m.Name() != "" && len(b) > 0 {
+		rawCopy := json.RawMessage(b)
+		_ = ikuai.OverviewCoalescer.Set(context.Background(), m.Name(), &rawCopy)
+	}
+	return b, err
 }
 
 // GetMonitorResources returns 1h CPU/memory/temp time-series (live or archived).
@@ -717,130 +728,66 @@ func ChatStream(ctx context.Context, c *app.RequestContext) {
 		}
 	}
 
-	oaiMsgs := make([]map[string]any, 0, len(history))
-	for _, hm := range history {
-		oaiMsgs = append(oaiMsgs, map[string]any{"role": hm.Role, "content": hm.Content})
-	}
-
 	c.SetContentType("text/event-stream; charset=utf-8")
 	c.Response.Header.Set("Cache-Control", "no-cache")
 	_, _ = fmt.Fprintf(c, "event: meta\ndata: {\"session_id\":%q}\n\n", sid)
 	c.Flush()
 
 	llmModel := agentcore.NewOpenAIChatModel(cfg.BaseURL, apiKey, cfg.Model, cfg.FallbackModels)
-	chain := getAgentToolChain()
+	eng := getAgentEngine()
 	var fullReply strings.Builder
 
-	// Multi-turn ReAct tool-calling loop (up to 4 rounds).
-	for round := 0; round < 4; round++ {
-		turnRes, err := llmModel.StreamTurn(ctx, agentcore.StreamTurnRequest{
-			SystemBlocks: syspromptBlocksToStrings(assembledPrompt.System),
-			Messages:     oaiMsgs,
-			Tools:        aiToolDefinitions(),
-			OnDelta: func(delta string) {
-				b, _ := json.Marshal(map[string]string{"delta": delta})
-				_, _ = fmt.Fprintf(c, "event: delta\ndata: %s\n\n", b)
-				c.Flush()
-			},
-		})
-		if err != nil {
-			b, _ := json.Marshal(map[string]string{"error": err.Error()})
-			_, _ = fmt.Fprintf(c, "event: error\ndata: %s\n\n", b)
-			c.Flush()
-			return
-		}
-		if len(turnRes.FallbackHops) > 0 {
-			mb, _ := json.Marshal(map[string]any{"model": turnRes.ModelUsed, "fallback_hops": turnRes.FallbackHops})
-			_, _ = fmt.Fprintf(c, "event: model_info\ndata: %s\n\n", mb)
-			c.Flush()
-		}
-		if turnRes.Text != "" {
-			fullReply.WriteString(turnRes.Text)
-		}
-		if len(turnRes.ToolCalls) == 0 {
-			break
-		}
-
-		assistantToolCalls := make([]map[string]any, 0, len(turnRes.ToolCalls))
-		for _, tc := range turnRes.ToolCalls {
-			assistantToolCalls = append(assistantToolCalls, map[string]any{
-				"id":   tc.ID,
-				"type": "function",
-				"function": map[string]any{
-					"name":      tc.Name,
-					"arguments": tc.Args,
-				},
-			})
-		}
-		oaiMsgs = append(oaiMsgs, map[string]any{
-			"role":       "assistant",
-			"content":    turnRes.Text,
-			"tool_calls": assistantToolCalls,
-		})
-
-		for _, tc := range turnRes.ToolCalls {
-			if isWriteAITool(tc.Name) {
-				act, propErr := proposeWriteTool(ctx, sid, routerName, tc.Name, tc.Args)
-				if propErr != nil {
-					resText := "工具参数校验失败: " + propErr.Error()
-					rb, _ := json.Marshal(map[string]any{"id": tc.ID, "name": tc.Name, "ok": false, "failure_class": "invalid_argument", "summary": resText})
-					_, _ = fmt.Fprintf(c, "event: tool_result\ndata: %s\n\n", rb)
-					c.Flush()
-					oaiMsgs = append(oaiMsgs, map[string]any{"role": "tool", "tool_call_id": tc.ID, "content": resText})
-					continue
-				}
-				ab, _ := json.Marshal(act)
-				_, _ = fmt.Fprintf(c, "event: action\ndata: %s\n\n", ab)
-				c.Flush()
-				oaiMsgs = append(oaiMsgs, map[string]any{
-					"role":         "tool",
-					"tool_call_id": tc.ID,
-					"content":      fmt.Sprintf("已生成持久化待用户确认卡片（%s: %s，幂等键 %s），尚未执行。请提醒用户核对并点击卡片上的「确认执行」按钮。", act.ID, act.Title, act.IdempotencyKey),
-				})
-				continue
-			}
-
-			// Read-only tool execution through non-bypassable oagentkit/guardx/invoke.Chain!
-			tb, _ := json.Marshal(map[string]any{"id": tc.ID, "name": tc.Name, "risk_level": "read", "status": "running"})
-			_, _ = fmt.Fprintf(c, "event: tool_call\ndata: %s\n\n", tb)
-			c.Flush()
-
-			toolCtx, cancel := context.WithTimeout(ctx, 12*time.Second)
-			toolCtx = agentcore.WithExecMeta(toolCtx, &agentcore.ExecutionContext{
-				CallID:    tc.ID,
-				SessionID: sid,
-				RouterID:  routerName,
-				Caller:    "llm_react",
-			})
+	// Multi-turn ReAct loop governed by goagent-runtime, oagentkit/agent/roundguard,
+	// oagentkit/textx/budget+compact, goagent-kernel/watchdog, and goagent-runtime/trace.
+	_, runErr := eng.RunReActLoop(ctx, llmModel, agentcore.ReActRequest{
+		SessionID:    sid,
+		RouterID:     routerName,
+		Caller:       "llm_react",
+		SystemBlocks: syspromptBlocksToStrings(assembledPrompt.System),
+		History:      chatHistoryToMessages(history),
+		Tools:        getAgentToolChain().ToolSpecs(),
+		ExecuteRead: func(toolCtx context.Context, tc rtchat.ToolCall) (string, time.Duration, int, error) {
 			callStart := time.Now()
-			res, _, execErr := chain.Do(toolCtx, invoke.Call{Server: routerName, Name: tc.Name, Args: tc.Args})
-			cancel()
-			durMs := time.Since(callStart).Milliseconds()
-
-			outText := res.Text
-			failClass := ""
-			retryable := false
-			summary := fmt.Sprintf("已完成 (%dms, %dB)", durMs, len(outText))
-			if execErr != nil {
-				failClass = string(toolfail.Classify(execErr))
-				retryable = toolfail.Retryable(execErr)
-				outText = fmt.Sprintf("执行失败 [%s]: %s", failClass, execErr.Error())
-				summary = execErr.Error()
+			res, _, execErr := getAgentToolChain().Do(toolCtx, invoke.Call{Server: routerName, Name: tc.Name, Args: tc.Arguments, Caller: "llm_react"})
+			meta := agentcore.ExecMetaFrom(toolCtx)
+			neutralized := 0
+			if meta != nil {
+				neutralized = meta.NeutralizedInjections
 			}
-			rb, _ := json.Marshal(map[string]any{
-				"id":                     tc.ID,
-				"name":                   tc.Name,
-				"ok":                     execErr == nil,
-				"duration_ms":            durMs,
-				"failure_class":          failClass,
-				"retryable":              retryable,
-				"neutralized_injections": agentcore.ExecMetaFrom(toolCtx).NeutralizedInjections,
-				"summary":                summary,
-			})
-			_, _ = fmt.Fprintf(c, "event: tool_result\ndata: %s\n\n", rb)
+			return res.Text, time.Since(callStart), neutralized, execErr
+		},
+		ProposeWrite: func(pCtx context.Context, tc rtchat.ToolCall) (string, string, string, error) {
+			act, propErr := proposeWriteTool(pCtx, sid, routerName, tc.Name, tc.Arguments)
+			if propErr != nil {
+				return "", "", "", propErr
+			}
+			ab, _ := json.Marshal(act)
+			_, _ = fmt.Fprintf(c, "event: action\ndata: %s\n\n", ab)
 			c.Flush()
-			oaiMsgs = append(oaiMsgs, map[string]any{"role": "tool", "tool_call_id": tc.ID, "content": outText})
-		}
+			return act.ID, act.Title, act.IdempotencyKey, nil
+		},
+		Emit: func(ev agentcore.ReActEvent) {
+			if ev.Type == "delta" {
+				if d, ok := ev.Payload["delta"].(string); ok {
+					fullReply.WriteString(d)
+				}
+			}
+			b, _ := json.Marshal(ev.Payload)
+			_, _ = fmt.Fprintf(c, "event: %s\ndata: %s\n\n", ev.Type, b)
+			c.Flush()
+		},
+	})
+	if runErr != nil {
+		b, _ := json.Marshal(map[string]string{"error": runErr.Error()})
+		_, _ = fmt.Fprintf(c, "event: error\ndata: %s\n\n", b)
+		c.Flush()
+		return
+	}
+	if llmModel != nil && len(llmModel.FallbackModels) > 0 {
+		// Keep model_info event emitted if fallback chain is configured.
+		mb, _ := json.Marshal(map[string]any{"primary_model": llmModel.PrimaryModel, "fallback_models": llmModel.FallbackModels})
+		_, _ = fmt.Fprintf(c, "event: model_info\ndata: %s\n\n", mb)
+		c.Flush()
 	}
 
 	if gdb != nil && fullReply.Len() > 0 {
@@ -897,8 +844,8 @@ func RunAgentWorkflow(ctx context.Context, c *app.RequestContext) {
 	_, _ = fmt.Fprintf(c, "event: meta\ndata: {\"session_id\":%q,\"workflow_id\":%q,\"workflow_title\":%q}\n\n", sid, wf.ID, wf.Title)
 	c.Flush()
 
-	chain := getAgentToolChain()
-	runID, evidencePrompt, err := agentcore.RunWorkflow(ctx, *wf, routerName, sid, req.Target, chain, probeWorkflowExtra, func(ev agentcore.WorkflowStepEvent) {
+	eng := getAgentEngine()
+	runID, evidencePrompt, _, err := agentcore.RunWorkflow(ctx, eng, *wf, routerName, sid, req.Target, probeWorkflowExtra, func(ev agentcore.WorkflowStepEvent) {
 		b, _ := json.Marshal(ev)
 		_, _ = fmt.Fprintf(c, "event: workflow_step\ndata: %s\n\n", b)
 		c.Flush()
@@ -913,7 +860,7 @@ func RunAgentWorkflow(ctx context.Context, c *app.RequestContext) {
 	_, _ = fmt.Fprintf(c, "event: workflow_done\ndata: %s\n\n", rb)
 	c.Flush()
 
-	// Hand deterministic fenced evidence to LLM for synthesis + optional write-action proposals.
+	// Hand deterministic fenced evidence to LLM via unified AgentEngine ReAct/roundguard/trace loop.
 	routerCtx := "SOP evidence ready"
 	if m := ikuai.GetRegistry().Get(routerName); m != nil {
 		if raw, ovErr := buildOverviewPayload(ctx, m); ovErr == nil {
@@ -922,69 +869,50 @@ func RunAgentWorkflow(ctx context.Context, c *app.RequestContext) {
 	}
 	assembledPrompt := agentcore.BuildRouterSystemPrompt(routerName, routerCtx, time.Now())
 	llmModel := agentcore.NewOpenAIChatModel(cfg.BaseURL, apiKey, cfg.Model, cfg.FallbackModels)
-	oaiMsgs := []map[string]any{
-		{"role": "user", "content": evidencePrompt},
-	}
 	var fullReply strings.Builder
-	for round := 0; round < 3; round++ {
-		turnRes, turnErr := llmModel.StreamTurn(ctx, agentcore.StreamTurnRequest{
-			SystemBlocks: syspromptBlocksToStrings(assembledPrompt.System),
-			Messages:     oaiMsgs,
-			Tools:        aiToolDefinitions(),
-			OnDelta: func(delta string) {
-				dbBytes, _ := json.Marshal(map[string]string{"delta": delta})
-				_, _ = fmt.Fprintf(c, "event: delta\ndata: %s\n\n", dbBytes)
-				c.Flush()
-			},
-		})
-		if turnErr != nil {
-			eb, _ := json.Marshal(map[string]string{"error": turnErr.Error()})
-			_, _ = fmt.Fprintf(c, "event: error\ndata: %s\n\n", eb)
+	_, runErr := eng.RunReActLoop(ctx, llmModel, agentcore.ReActRequest{
+		SessionID:    sid,
+		RouterID:     routerName,
+		Caller:       "sop_workflow",
+		SystemBlocks: syspromptBlocksToStrings(assembledPrompt.System),
+		History:      []rtchat.Message{{Role: rtchat.RoleUser, Content: evidencePrompt}},
+		Tools:        getAgentToolChain().ToolSpecs(),
+		ExecuteRead: func(toolCtx context.Context, tc rtchat.ToolCall) (string, time.Duration, int, error) {
+			callStart := time.Now()
+			res, _, execErr := getAgentToolChain().Do(toolCtx, invoke.Call{Server: routerName, Name: tc.Name, Args: tc.Arguments, Caller: "sop_workflow"})
+			meta := agentcore.ExecMetaFrom(toolCtx)
+			neutralized := 0
+			if meta != nil {
+				neutralized = meta.NeutralizedInjections
+			}
+			return res.Text, time.Since(callStart), neutralized, execErr
+		},
+		ProposeWrite: func(pCtx context.Context, tc rtchat.ToolCall) (string, string, string, error) {
+			act, propErr := proposeWriteTool(pCtx, sid, routerName, tc.Name, tc.Arguments)
+			if propErr != nil {
+				return "", "", "", propErr
+			}
+			ab, _ := json.Marshal(act)
+			_, _ = fmt.Fprintf(c, "event: action\ndata: %s\n\n", ab)
 			c.Flush()
-			return
-		}
-		if turnRes.Text != "" {
-			fullReply.WriteString(turnRes.Text)
-		}
-		if len(turnRes.ToolCalls) == 0 {
-			break
-		}
-		assistantToolCalls := make([]map[string]any, 0, len(turnRes.ToolCalls))
-		for _, tc := range turnRes.ToolCalls {
-			assistantToolCalls = append(assistantToolCalls, map[string]any{
-				"id": tc.ID, "type": "function",
-				"function": map[string]any{"name": tc.Name, "arguments": tc.Args},
-			})
-		}
-		oaiMsgs = append(oaiMsgs, map[string]any{"role": "assistant", "content": turnRes.Text, "tool_calls": assistantToolCalls})
-		for _, tc := range turnRes.ToolCalls {
-			if isWriteAITool(tc.Name) {
-				act, propErr := proposeWriteTool(ctx, sid, routerName, tc.Name, tc.Args)
-				if propErr != nil {
-					oaiMsgs = append(oaiMsgs, map[string]any{"role": "tool", "tool_call_id": tc.ID, "content": "参数校验失败: " + propErr.Error()})
-					continue
+			return act.ID, act.Title, act.IdempotencyKey, nil
+		},
+		Emit: func(ev agentcore.ReActEvent) {
+			if ev.Type == "delta" {
+				if d, ok := ev.Payload["delta"].(string); ok {
+					fullReply.WriteString(d)
 				}
-				ab, _ := json.Marshal(act)
-				_, _ = fmt.Fprintf(c, "event: action\ndata: %s\n\n", ab)
-				c.Flush()
-				oaiMsgs = append(oaiMsgs, map[string]any{
-					"role": "tool", "tool_call_id": tc.ID,
-					"content": fmt.Sprintf("已生成待确认卡片 %s (%s)，请提示用户点击确认。", act.ID, act.Title),
-				})
-				continue
 			}
-			toolCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
-			toolCtx = agentcore.WithExecMeta(toolCtx, &agentcore.ExecutionContext{
-				CallID: tc.ID, SessionID: sid, RouterID: routerName, Caller: "sop_workflow",
-			})
-			res, _, execErr := chain.Do(toolCtx, invoke.Call{Server: routerName, Name: tc.Name, Args: tc.Args})
-			cancel()
-			if execErr != nil {
-				oaiMsgs = append(oaiMsgs, map[string]any{"role": "tool", "tool_call_id": tc.ID, "content": execErr.Error()})
-			} else {
-				oaiMsgs = append(oaiMsgs, map[string]any{"role": "tool", "tool_call_id": tc.ID, "content": res.Text})
-			}
-		}
+			dbBytes, _ := json.Marshal(ev.Payload)
+			_, _ = fmt.Fprintf(c, "event: %s\ndata: %s\n\n", ev.Type, dbBytes)
+			c.Flush()
+		},
+	})
+	if runErr != nil {
+		eb, _ := json.Marshal(map[string]string{"error": runErr.Error()})
+		_, _ = fmt.Fprintf(c, "event: error\ndata: %s\n\n", eb)
+		c.Flush()
+		return
 	}
 
 	if gdb != nil && fullReply.Len() > 0 {
@@ -997,6 +925,14 @@ func RunAgentWorkflow(ctx context.Context, c *app.RequestContext) {
 	}
 	_, _ = fmt.Fprintf(c, "event: done\ndata: {}\n\n")
 	c.Flush()
+}
+
+func chatHistoryToMessages(rows []model.ChatMessage) []rtchat.Message {
+	out := make([]rtchat.Message, 0, len(rows))
+	for _, r := range rows {
+		out = append(out, rtchat.Message{Role: r.Role, Content: r.Content})
+	}
+	return out
 }
 
 // probeWorkflowExtra runs deterministic domain-specific probes used by the client
@@ -1072,9 +1008,6 @@ func probeWorkflowExtra(ctx context.Context, routerID, probeName, target string)
 		return "", fmt.Errorf("unknown workflow probe: %s", probeName)
 	}
 }
-
-// Keep unused fence guard clean in ikuai_modules.go when only transitive callers need it.
-var _ = fence.Data
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
 

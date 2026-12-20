@@ -193,12 +193,13 @@ func (c *CronStreamDomainConfig) GetTag() string {
 
 var GlobalConfig *Config
 
-// Init loads config from path using oekit/core/config and applies env overrides.
+// Init loads config from path using oekit/core/config in strict mode
+// (rejecting unknown keys to prevent silent config typos) and applies env overlays.
 func Init(configPath string) error {
 	cfg := Default()
 	if configPath != "" {
 		if _, err := os.Stat(configPath); err == nil {
-			if err := config.LoadFile(configPath, cfg); err != nil {
+			if err := config.LoadFile(configPath, cfg, config.WithStrict()); err != nil {
 				return errors.Wrap(err, "load config file")
 			}
 		}

@@ -21,10 +21,14 @@ type AIPendingAction struct {
 	Error         string     `gorm:"type:text" json:"error,omitempty"`
 	FailureClass  string     `gorm:"size:32" json:"failure_class,omitempty"`
 	Retryable     bool       `json:"retryable"`
-	FenceToken    uint64     `gorm:"default:0" json:"fence_token"`
-	HolderID      string     `gorm:"size:64" json:"-"`
-	IntentExpires *time.Time `json:"intent_expires,omitempty"`
-	CreatedAt     time.Time  `gorm:"index" json:"created_at"`
+	FenceToken       uint64     `gorm:"default:0" json:"fence_token"`
+	HolderID         string     `gorm:"size:64" json:"-"`
+	IntentExpires    *time.Time `json:"intent_expires,omitempty"`
+	ResourceHolder   string     `gorm:"index;size:64" json:"-"`
+	ResourceExpires  *time.Time `json:"-"`
+	ReconcileHolder  string     `gorm:"size:64" json:"-"`
+	ReconcileExpires *time.Time `json:"-"`
+	CreatedAt        time.Time  `gorm:"index" json:"created_at"`
 	ExpiresAt     time.Time  `gorm:"index" json:"expires_at"`
 	DecidedAt     *time.Time `json:"decided_at,omitempty"`
 }

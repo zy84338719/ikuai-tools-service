@@ -6,18 +6,16 @@ import (
 )
 
 func TestAIToolDefinitionsAndClassification(t *testing.T) {
-	tools := aiToolDefinitions()
+	tools := getAgentToolChain().ToolSpecs()
 	if len(tools) < 10 {
 		t.Fatalf("expected >=10 tool definitions, got %d", len(tools))
 	}
 	readCount, writeCount := 0, 0
 	for _, td := range tools {
-		fn, _ := td["function"].(map[string]any)
-		name, _ := fn["name"].(string)
-		if name == "" {
-			t.Fatalf("missing tool name: %#v", td)
+		if td.Name == "" || td.Description == "" || td.Parameters == "" {
+			t.Fatalf("incomplete tool spec: %#v", td)
 		}
-		if isWriteAITool(name) {
+		if isWriteAITool(td.Name) {
 			writeCount++
 		} else {
 			readCount++

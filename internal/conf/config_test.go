@@ -36,4 +36,11 @@ auth:
 	if err := Init(badRelease); err == nil {
 		t.Fatal("expected release mode without api_key to fail")
 	}
+
+	// Strict mode rejects unknown keys (e.g. misspelled config field).
+	typoCfg := filepath.Join(dir, "typo.yaml")
+	_ = os.WriteFile(typoCfg, []byte("server:\n  prot: 9997\n"), 0o600)
+	if err := Init(typoCfg); err == nil {
+		t.Fatal("expected strict config mode to reject unknown key 'server.prot'")
+	}
 }

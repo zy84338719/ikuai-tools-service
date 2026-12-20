@@ -11,6 +11,7 @@ import (
 
 	"github.com/oekit/concurrency/breaker"
 	"github.com/oekit/logx"
+	"github.com/oekit/pkg/cache"
 	"github.com/oekit/pkg/urlguard"
 	ikuaiapi "github.com/zy84338719/ikuai-api"
 	"github.com/zy84338719/ikuai-api/service"
@@ -97,6 +98,23 @@ var routerURLGuard = func() *urlguard.Guard {
 	g, _ := urlguard.New(urlguard.WithAllowPrivate(), urlguard.WithAllowedSchemes("http", "https"))
 	return g
 }()
+
+// OverviewCoalescer collapses concurrent upstream overview polls from multiple browser tabs,
+// SSE streams, and AI agent tools targeting the same router within a short 300ms window.
+var OverviewCoalescer = cache.NewSingleFlightCache(cache.NewLocalCache[json.RawMessage](cache.LocalConfig[json.RawMessage]{
+	TTL:               300 * time.Millisecond,
+	MaxSize:           128,
+	NoBackgroundSweep: true,
+	EvictPolicy:       cache.EvictLRU,
+	CloneOnRead: func(src *json.RawMessage) *json.RawMessage {
+		if src == nil {
+			return nil
+		}
+		cp := make(json.RawMessage, len(*src))
+		copy(cp, *src)
+		return &cp
+	},
+}))
 
 func buildDirectManager(name, baseURL, token string, insecure bool, timeoutSec int) (*Manager, error) {
 	baseURL = strings.TrimSpace(baseURL)

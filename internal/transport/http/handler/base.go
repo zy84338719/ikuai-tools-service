@@ -3,10 +3,12 @@ package handler
 import (
 	"context"
 	"encoding/json"
+	stderrors "errors"
 	"strings"
 
 	"github.com/cloudwego/hertz/pkg/app"
-	"github.com/zy84338719/ikuai-api/service"
+	"github.com/oekit/logx"
+	pkgerrors "github.com/oekit/pkg/errors"
 	"github.com/zy84338719/ikuai-tools-service/internal/ikuai"
 	"github.com/zy84338719/ikuai-tools-service/internal/pkg/resp"
 )
@@ -47,19 +49,6 @@ func managerFor(c *app.RequestContext) *ikuai.Manager {
 	return m
 }
 
-func ikuaiAPI(c *app.RequestContext) *service.APIClient {
-	m := managerFor(c)
-	if m == nil {
-		return nil
-	}
-	api := m.API()
-	if api == nil {
-		resp.InternalError(c, "direct ikuai client not connected; use gateway endpoint for agent routers")
-		return nil
-	}
-	return api
-}
-
 // rawCall executes a v4 request through Manager.RawCall, transparently handling
 // both Direct routers and cross-network ikuai-agent routers.
 func rawCall(ctx context.Context, c *app.RequestContext, method, path string, params map[string]string, body any) {
@@ -80,13 +69,41 @@ func handleRawError(c *app.RequestContext, err error) {
 	if err == nil {
 		return
 	}
-	// Preserve ikuai-api APIError status & code when present.
-	type statusCoder interface {
+	// Structured BizError short-circuit (single-source oekit/pkg/errors carrier).
+	if biz, ok := pkgerrors.AsBizError(err); ok {
+		status := biz.StatusCode()
+		if status == 0 {
+			status = 500
+		}
+		code := biz.BizCode
+		if code == 0 {
+			code = 1006
+		}
+		c.JSON(status, resp.Response{Code: code, Message: biz.Message})
+		return
+	}
+
+	var apiErr interface {
+		error
 		HTTPStatus() int
 	}
-	type apiErrLike interface {
-		Error() string
+	if stderrors.As(err, &apiErr) {
+		st := apiErr.HTTPStatus()
+		switch {
+		case st == 401 || st == 403:
+			resp.Unauthorized(c, apiErr.Error())
+		case st == 404:
+			resp.NotFound(c, apiErr.Error())
+		case st >= 400 && st < 500:
+			resp.BadRequest(c, apiErr.Error())
+		case st == 503 || st == 504:
+			resp.ErrorWithMessage(c, 1007, apiErr.Error())
+		default:
+			resp.InternalError(c, apiErr.Error())
+		}
+		return
 	}
+
 	msg := err.Error()
 	switch {
 	case strings.Contains(msg, "3007") || strings.Contains(msg, "1008") || strings.Contains(msg, "unauthorized"):
@@ -98,6 +115,7 @@ func handleRawError(c *app.RequestContext, err error) {
 	case strings.Contains(msg, "not connected") || strings.Contains(msg, "offline") || strings.Contains(msg, "circuit"):
 		resp.ErrorWithMessage(c, 1007, msg)
 	default:
+		logx.Error("router raw call failed", logx.ErrKey, err)
 		resp.InternalError(c, msg)
 	}
 }

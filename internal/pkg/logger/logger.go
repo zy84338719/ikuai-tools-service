@@ -12,11 +12,13 @@ var (
 	rotSink     *sink.RotatingSink
 )
 
-// Init wires oekit/logx structured logging and a dedicated audit logger.
+// Init wires oekit/logx structured logging with sensitive credential redaction
+// and a dedicated audit logger (audit level locked at Info, immune to LOG_LEVEL).
 func Init(cfg *conf.Config) error {
 	level := logx.ParseLogLevelOr(cfg.Log.Level, logx.LevelInfo)
 
-	base := logx.NewSlogLogger(cfg.App.Name, logx.WithLevel(level))
+	raw := logx.NewSlogLogger(cfg.App.Name, logx.WithLevel(level))
+	base := logx.WithFilter(raw, logx.FilterKey("password", "passwd", "token", "secret", "api_key", "apikey", "authorization"))
 	if cfg.Log.Filename != "" {
 		s, err := sink.NewRotatingSink(
 			cfg.Log.Filename,

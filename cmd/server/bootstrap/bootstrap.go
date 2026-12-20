@@ -13,16 +13,21 @@ import (
 
 	"github.com/cloudwego/hertz/pkg/app"
 	"github.com/cloudwego/hertz/pkg/app/server"
+	"github.com/cloudwego/hertz/pkg/common/hlog"
 	kserver "github.com/cloudwego/kitex/server"
+	"github.com/cloudwego/kitex/pkg/klog"
+	"github.com/oekit/bootstrap"
+	"github.com/oekit/bootstrap/healthz"
+	"github.com/oekit/concurrency/async"
+	hz "github.com/oekit/hertz"
+	ekitkitex "github.com/oekit/kitex"
+	"github.com/oekit/logx/kitexlog"
+	mw "github.com/oekit/middleware"
+	pkgerrors "github.com/oekit/pkg/errors"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
 	"github.com/zy84338719/ikuai-agent/agentrpc/kitex_gen/agent/agentgatewayservice"
 	exportermetrics "github.com/zy84338719/ikuai_exporter/metrics"
-	hz "github.com/oekit/hertz"
-	ekitkitex "github.com/oekit/kitex"
-	"github.com/oekit/bootstrap"
-	"github.com/oekit/concurrency/async"
-	mw "github.com/oekit/middleware"
 	"github.com/zy84338719/ikuai-tools-service/internal/agenthub"
 	routersvc "github.com/zy84338719/ikuai-tools-service/internal/app/router"
 	"github.com/zy84338719/ikuai-tools-service/internal/conf"
@@ -74,6 +79,9 @@ func Run(configPath string) error {
 	)
 	apihandler.SetAgentHub(hub)
 	apihandler.InitWOLManager()
+	if err := apihandler.InitAgentEngine(agentRuntimeDir(cfg)); err != nil {
+		logger.Warn("init AgentEngine failed; falling back to ephemeral agent runtime", "err", err)
+	}
 
 	h := initServer(cfg)
 
@@ -103,7 +111,11 @@ func Run(configPath string) error {
 		bootstrap.WithServiceName(cfg.App.Name),
 		bootstrap.WithShutdownTimeout(15*time.Second),
 		bootstrap.WithShutdownHook("ikuai-cleanup", func(ctx context.Context) error {
+			healthz.MarkClosed()
 			apihandler.StopWOLManager()
+			_ = apihandler.CloseAgentEngine()
+			job.Stop()
+			logger.Sync()
 			if metricsSrv != nil {
 				sctx, cancel := context.WithTimeout(ctx, 3*time.Second)
 				defer cancel()
@@ -194,6 +206,8 @@ func loadRoutersFromDB() {
 }
 
 func initAgentGatewayServer(cfg *conf.Config, hub *agenthub.Hub) (kserver.Server, error) {
+	ekitkitex.SetDefaultPanicHandler()
+	klog.SetLogger(kitexlog.NewLogger(logger.L()))
 	addr := fmt.Sprintf("%s:%d", cfg.AgentGateway.Host, cfg.AgentGateway.Port)
 	opts := []kserver.Option{
 		kserver.WithServiceAddr(tcpNetAddr(addr)),
@@ -219,30 +233,90 @@ func initAgentGatewayServer(cfg *conf.Config, hub *agenthub.Hub) (kserver.Server
 
 func initServer(cfg *conf.Config) *server.Hertz {
 	addr := fmt.Sprintf("%s:%d", cfg.Server.Host, cfg.Server.Port)
+	hlog.SetLogger(hz.NewLogger(logger.L()))
 	h := server.New(
 		server.WithHostPorts(addr),
 		server.WithMaxRequestBodySize(16*1024*1024),
 	)
 
-	// oekit/middleware standard stack with DisableResponseWrap (handlers own JSON envelope).
+	// Register real dependency health checks into oekit/bootstrap/healthz.
+	healthz.RegisterCheck("database", func(ctx context.Context) error {
+		gdb := db.GetDB()
+		if gdb == nil {
+			return pkgerrors.New("database not initialized")
+		}
+		sqlDB, err := gdb.DB()
+		if err != nil {
+			return err
+		}
+		return sqlDB.PingContext(ctx)
+	})
+	if cfg.Redis.Enabled {
+		healthz.RegisterCheck("redis", func(ctx context.Context) error {
+			if err := redis.Ping(ctx); err != nil {
+				return healthz.Degraded(err)
+			}
+			return nil
+		})
+	}
+
+	// Map our 1001..1008 biz codes for oekit/middleware error bridging.
+	mw.SetStatusMapper(func(bizCode int) int {
+		switch bizCode {
+		case 0:
+			return 200
+		case 1001:
+			return 400
+		case 1002:
+			return 401
+		case 1003:
+			return 403
+		case 1004:
+			return 404
+		case 1005:
+			return 409
+		case 1007:
+			return 503
+		case 1008:
+			return 429
+		default:
+			return 500
+		}
+	})
+
+	// oekit/middleware production stack: Recovery + TraceID + CPU Shedding + Redacted AccessLog.
 	h.Use(mw.DefaultMiddleware(mw.StackConfig{
 		DisableResponseWrap: true,
 		SkipPaths:           []string{"/health", "/ready", "/live", "/metrics", "/assets"},
 	})...)
+	h.Use(mw.SheddingMiddleware(mw.WithShedderCPUThreshold(95)))
+	h.Use(mw.AccessLogMiddleware(
+		mw.WithAccessLogLogger(logger.L()),
+		mw.WithAccessLogRedactPathPrefixes("/api/v1/routers", "/api/v1/settings"),
+		mw.WithAccessLogSkipPaths("/health", "/ready", "/live", "/metrics", "/assets"),
+	))
 	h.Use(middleware.Logger())
 	h.Use(middleware.CORS(cfg.Server.CORSOrigins))
 	h.Use(middleware.Auth(cfg.Auth.APIKey))
 	h.Use(middleware.Audit())
 
-	// Health probes.
-	h.GET("/health", func(_ context.Context, c *app.RequestContext) {
-		resp.Success(c, map[string]any{"status": "ok", "service": cfg.App.Name, "version": cfg.App.Version})
+	// Real oekit/bootstrap/healthz probes.
+	h.GET("/health", func(ctx context.Context, c *app.RequestContext) {
+		status, _ := healthz.Handle(ctx)
+		body := c.Response.Body()
+		if len(body) == 0 {
+			c.JSON(status, map[string]any{"code": 0, "message": "ok", "data": map[string]any{"status": "ok", "service": cfg.App.Name, "version": cfg.App.Version}})
+		}
 	})
 	h.GET("/live", func(_ context.Context, c *app.RequestContext) {
 		resp.Success(c, map[string]any{"status": "live"})
 	})
-	h.GET("/ready", func(_ context.Context, c *app.RequestContext) {
-		resp.Success(c, map[string]any{"status": "ready"})
+	h.GET("/ready", func(ctx context.Context, c *app.RequestContext) {
+		status, _ := healthz.Handle(ctx)
+		body := c.Response.Body()
+		if len(body) == 0 {
+			c.JSON(status, map[string]any{"code": 0, "message": "ready", "data": map[string]any{"status": "ready"}})
+		}
 	})
 	h.GET("/ping", func(_ context.Context, c *app.RequestContext) {
 		resp.Success(c, map[string]any{"pong": true})
@@ -325,6 +399,8 @@ func registerAllRoutes(h *server.Hertz) {
 	chat.GET("/invocations", apihandler.ListAgentInvocations)
 	chat.GET("/workflows", apihandler.ListAgentWorkflows)
 	chat.POST("/workflows/:id/run", apihandler.RunAgentWorkflow)
+	chat.GET("/traces", apihandler.GetAgentTrace)
+	chat.POST("/sessions/:id/steer", apihandler.SteerAgentSession)
 
 	// ── Portal branding & announcements ──
 	portal := h.Group("/api/v1/portal")
@@ -756,6 +832,13 @@ func tcpNetAddr(addr string) net.Addr {
 }
 
 // Cleanup releases all resources gracefully.
+func agentRuntimeDir(cfg *conf.Config) string {
+	if cfg == nil || cfg.Database.Driver != "sqlite" || cfg.Database.DBName == "" || cfg.Database.DBName == ":memory:" {
+		return ""
+	}
+	return filepath.Dir(cfg.Database.DBName)
+}
+
 func Cleanup() {
 	job.Stop()
 	ikuai.GetRegistry().Close()
