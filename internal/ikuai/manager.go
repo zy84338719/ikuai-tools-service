@@ -328,6 +328,30 @@ func (m *Manager) Disk() *service.DiskService {
 	return service.NewDiskService(m.ActionCaller())
 }
 
+// Admin returns the standardized ikuai-api AdminService bound to this router manager.
+func (m *Manager) Admin() *service.AdminService {
+	if m == nil {
+		return nil
+	}
+	return service.NewAdminService(m.ActionCaller())
+}
+
+// Storage returns the standardized ikuai-api StorageService bound to this router manager.
+func (m *Manager) Storage() *service.StorageService {
+	if m == nil {
+		return nil
+	}
+	return service.NewStorageService(m.ActionCaller())
+}
+
+// Tools returns the standardized ikuai-api ToolsService bound to this router manager.
+func (m *Manager) Tools() *service.ToolsService {
+	if m == nil {
+		return nil
+	}
+	return service.NewToolsService(m.ActionCaller())
+}
+
 func (m *Manager) Close() {
 	if m == nil {
 		return

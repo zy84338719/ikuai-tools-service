@@ -236,6 +236,49 @@ func executeRawRouterTool(ctx context.Context, routerName, toolName, argsJSON st
 		b, _ := json.Marshal(res)
 		return string(b), nil
 
+	case "list_api_tokens":
+		m := ikuai.GetRegistry().Get(routerName)
+		if m == nil {
+			return "", toolfail.New(toolfail.ClassNotFound, "router_missing", fmt.Sprintf("router %q not found", routerName))
+		}
+		res, err := m.Admin().ListAPITokens(ctx)
+		if err != nil {
+			return "", err
+		}
+		b, _ := json.Marshal(res)
+		return string(b), nil
+
+	case "list_files":
+		m := ikuai.GetRegistry().Get(routerName)
+		if m == nil {
+			return "", toolfail.New(toolfail.ClassNotFound, "router_missing", fmt.Sprintf("router %q not found", routerName))
+		}
+		path := "/"
+		var fArgs struct {
+			Path string `json:"path"`
+		}
+		if json.Unmarshal([]byte(argsJSON), &fArgs) == nil && strings.TrimSpace(fArgs.Path) != "" {
+			path = strings.TrimSpace(fArgs.Path)
+		}
+		res, err := m.Storage().ListFiles(ctx, path)
+		if err != nil {
+			return "", err
+		}
+		b, _ := json.Marshal(res)
+		return string(b), nil
+
+	case "list_packet_captures":
+		m := ikuai.GetRegistry().Get(routerName)
+		if m == nil {
+			return "", toolfail.New(toolfail.ClassNotFound, "router_missing", fmt.Sprintf("router %q not found", routerName))
+		}
+		res, err := m.Tools().ListCaptures(ctx)
+		if err != nil {
+			return "", err
+		}
+		b, _ := json.Marshal(res)
+		return string(b), nil
+
 	case "list_wol_devices":
 		gdb := db.GetDB()
 		var devices []model.WOLDevice

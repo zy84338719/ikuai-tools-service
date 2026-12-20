@@ -120,6 +120,21 @@ func DefaultToolSpecs() map[string]ToolSpecMeta {
 			Parameters: schemaObj(map[string]any{}, nil),
 			RiskLevel: "read", ResourceTag: "disk", RetrySafety: sideeffect.RetrySafetySafe,
 		},
+		"list_api_tokens": {
+			Name: "list_api_tokens", Description: "查询路由器已创建的 API Token 列表、权限与有效期状态",
+			Parameters: schemaObj(map[string]any{}, nil),
+			RiskLevel: "read", ResourceTag: "api-tokens", RetrySafety: sideeffect.RetrySafetySafe,
+		},
+		"list_files": {
+			Name: "list_files", Description: "浏览路由器指定存储路径下的目录与文件列表",
+			Parameters: schemaObj(map[string]any{"path": strSchema("绝对路径，默认 /")}, nil),
+			RiskLevel: "read", ResourceTag: "files", RetrySafety: sideeffect.RetrySafetySafe,
+		},
+		"list_packet_captures": {
+			Name: "list_packet_captures", Description: "查询路由器抓包任务列表与状态",
+			Parameters: schemaObj(map[string]any{}, nil),
+			RiskLevel: "read", ResourceTag: "tcpdump", RetrySafety: sideeffect.RetrySafetySafe,
+		},
 		"list_wol_devices": {
 			Name: "list_wol_devices", Description: "查询已录入的远程开机 (WOL) 设备列表",
 			Parameters: schemaObj(map[string]any{}, nil),
@@ -214,7 +229,7 @@ func DefaultToolSpecs() map[string]ToolSpecMeta {
 // DefaultPolicy builds the iKuai toolgate/policy ruleset on top of policy.DefaultPolicy.
 func DefaultPolicy() *policy.Policy {
 	p := policy.DefaultPolicy()
-	readTools := []string{"get_overview", "list_online_clients", "list_port_mappings", "list_docker_containers", "list_virtual_machines", "list_disk_partitions", "list_wol_devices", "get_health_score"}
+	readTools := []string{"get_overview", "list_online_clients", "list_port_mappings", "list_docker_containers", "list_virtual_machines", "list_disk_partitions", "list_api_tokens", "list_files", "list_packet_captures", "list_wol_devices", "get_health_score"}
 	p.Rules = append(p.Rules, policy.Rule{
 		ID:      "ikuai-readonly-auto",
 		OpTypes: []string{string(policy.OpToolCall)},
@@ -409,7 +424,8 @@ func (tc *ToolChain) PermGate() *permgate.Service { return tc.permSvc }
 func (tc *ToolChain) ToolSpecs() []rtchat.ToolSpec {
 	order := []string{
 		"get_overview", "list_online_clients", "list_port_mappings",
-		"list_docker_containers", "list_virtual_machines", "list_disk_partitions", "list_wol_devices", "get_health_score",
+		"list_docker_containers", "list_virtual_machines", "list_disk_partitions",
+		"list_api_tokens", "list_files", "list_packet_captures", "list_wol_devices", "get_health_score",
 		"block_client", "unblock_client", "kick_client",
 		"wake_wol", "create_port_mapping", "reconnect_wan",
 	}
