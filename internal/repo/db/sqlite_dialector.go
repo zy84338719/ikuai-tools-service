@@ -2,6 +2,7 @@ package db
 
 import (
 	"database/sql"
+	"fmt"
 	"strings"
 
 	"gorm.io/gorm"
@@ -70,6 +71,165 @@ func (m sqliteMigrator) Run(value interface{}) error {
 		}
 	}
 	return nil
+}
+
+func (m sqliteMigrator) HasTable(value interface{}) bool {
+	var count int64
+	m.RunWithValue(value, func(stmt *gorm.Statement) error {
+		return m.DB.Raw("SELECT count(*) FROM sqlite_master WHERE type='table' AND name=?", stmt.Table).Row().Scan(&count)
+	})
+	return count > 0
+}
+
+func (m sqliteMigrator) GetTables() ([]string, error) {
+	var tables []string
+	err := m.DB.Raw("SELECT name FROM sqlite_master WHERE type='table'").Scan(&tables).Error
+	return tables, err
+}
+
+func (m sqliteMigrator) DropTable(values ...interface{}) error {
+	values = m.ReorderModels(values, false)
+	tx := m.DB.Session(&gorm.Session{})
+	for i := len(values) - 1; i >= 0; i-- {
+		if err := m.RunWithValue(values[i], func(stmt *gorm.Statement) error {
+			return tx.Exec("DROP TABLE IF EXISTS ?", clause.Table{Name: stmt.Table}).Error
+		}); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (m sqliteMigrator) CurrentDatabase() (name string) {
+	var seq interface{}
+	var file interface{}
+	_ = m.DB.Raw("PRAGMA database_list").Row().Scan(&seq, &name, &file)
+	return name
+}
+
+func (m sqliteMigrator) ColumnTypes(value interface{}) ([]gorm.ColumnType, error) {
+	columnTypes := make([]gorm.ColumnType, 0)
+	err := m.RunWithValue(value, func(stmt *gorm.Statement) error {
+		type pragmaCol struct {
+			CID       int
+			Name      string
+			Type      string
+			NotNull   int
+			DfltValue sql.NullString
+			PK        int
+		}
+		var cols []pragmaCol
+		if err := m.DB.Raw("SELECT * FROM PRAGMA_table_info(?)", stmt.Table).Scan(&cols).Error; err != nil {
+			return err
+		}
+		for _, c := range cols {
+			rawType := strings.TrimSpace(c.Type)
+			baseType := strings.ToUpper(rawType)
+			if idx := strings.IndexAny(baseType, "( "); idx > 0 {
+				baseType = baseType[:idx]
+			}
+			dflt := sql.NullString{}
+			if c.DfltValue.Valid {
+				v := strings.Trim(strings.TrimSpace(c.DfltValue.String), "'\"")
+				if !strings.EqualFold(v, "null") {
+					dflt = sql.NullString{String: v, Valid: true}
+				}
+			}
+			colType := migrator.ColumnType{
+				NameValue:          sql.NullString{String: c.Name, Valid: true},
+				ColumnTypeValue:    sql.NullString{String: rawType, Valid: rawType != ""},
+				DataTypeValue:      sql.NullString{String: baseType, Valid: baseType != ""},
+				PrimaryKeyValue:    sql.NullBool{Bool: c.PK > 0, Valid: true},
+				AutoIncrementValue: sql.NullBool{Bool: c.PK > 0 && baseType == "INTEGER", Valid: true},
+				NullableValue:      sql.NullBool{Bool: c.NotNull == 0, Valid: true},
+				DefaultValueValue:  dflt,
+			}
+			columnTypes = append(columnTypes, colType)
+		}
+		return nil
+	})
+	return columnTypes, err
+}
+
+func (m sqliteMigrator) HasColumn(value interface{}, name string) bool {
+	if name == "" {
+		return false
+	}
+	if types, err := m.ColumnTypes(value); err == nil {
+		for _, ct := range types {
+			if strings.EqualFold(ct.Name(), name) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func (m sqliteMigrator) HasIndex(value interface{}, name string) bool {
+	var count int64
+	m.RunWithValue(value, func(stmt *gorm.Statement) error {
+		if stmt.Schema != nil {
+			if idx := stmt.Schema.LookIndex(name); idx != nil {
+				name = idx.Name
+			}
+		}
+		if name == "" {
+			return nil
+		}
+		return m.DB.Raw("SELECT count(*) FROM sqlite_master WHERE type='index' AND tbl_name=? AND name=?", stmt.Table, name).Row().Scan(&count)
+	})
+	return count > 0
+}
+
+func (m sqliteMigrator) CreateIndex(value interface{}, name string) error {
+	return m.RunWithValue(value, func(stmt *gorm.Statement) error {
+		if stmt.Schema == nil {
+			return fmt.Errorf("failed to create index with name %v", name)
+		}
+		idx := stmt.Schema.LookIndex(name)
+		if idx == nil {
+			return fmt.Errorf("failed to create index with name %v", name)
+		}
+		opts := m.Migrator.BuildIndexOptions(idx.Fields, stmt)
+		values := []interface{}{clause.Column{Name: idx.Name}, clause.Table{Name: stmt.Table}, opts}
+		createSQL := "CREATE "
+		if idx.Class != "" {
+			createSQL += idx.Class + " "
+		}
+		createSQL += "INDEX ?"
+		if idx.Type != "" {
+			createSQL += " USING " + idx.Type
+		}
+		createSQL += " ON ??"
+		if idx.Where != "" {
+			createSQL += " WHERE " + idx.Where
+		}
+		return m.DB.Exec(createSQL, values...).Error
+	})
+}
+
+func (m sqliteMigrator) DropIndex(value interface{}, name string) error {
+	return m.RunWithValue(value, func(stmt *gorm.Statement) error {
+		if stmt.Schema != nil {
+			if idx := stmt.Schema.LookIndex(name); idx != nil {
+				name = idx.Name
+			}
+		}
+		return m.DB.Exec("DROP INDEX ?", clause.Column{Name: name}).Error
+	})
+}
+
+func (m sqliteMigrator) HasConstraint(value interface{}, name string) bool {
+	var count int64
+	m.RunWithValue(value, func(stmt *gorm.Statement) error {
+		if stmt.Schema != nil {
+			if c, _ := m.GuessConstraintInterfaceAndTable(stmt, name); c != nil {
+				name = c.GetName()
+			}
+		}
+		return m.DB.Raw("SELECT count(*) FROM sqlite_master WHERE type='table' AND name=? AND sql LIKE ?", stmt.Table, "%CONSTRAINT "+name+"%").Row().Scan(&count)
+	})
+	return count > 0
 }
 
 func (d *sqliteDialector) Migrator(db *gorm.DB) gorm.Migrator {
