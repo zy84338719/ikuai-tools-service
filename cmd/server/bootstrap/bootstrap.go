@@ -298,6 +298,7 @@ func initServer(cfg *conf.Config) *server.Hertz {
 		mw.WithAccessLogSkipPaths("/health", "/ready", "/live", "/metrics", "/assets"),
 	))
 	h.Use(middleware.Logger())
+	h.Use(middleware.SecurityHeaders())
 	h.Use(middleware.CORS(cfg.Server.CORSOrigins))
 	h.Use(middleware.Auth(cfg.Auth.APIKey))
 	h.Use(middleware.Audit())
@@ -895,10 +896,16 @@ func registerStaticFrontend(h *server.Hertz, cfg *conf.Config) {
 		if rel != "" {
 			candidate := filepath.Join(absDist, filepath.Clean("/"+rel))
 			if fileExists(candidate) {
+				if strings.HasPrefix(rel, "assets/") {
+					c.Response.Header.Set("Cache-Control", "public, max-age=31536000, immutable")
+				} else {
+					c.Response.Header.Set("Cache-Control", "no-cache")
+				}
 				c.File(candidate)
 				return
 			}
 		}
+		c.Response.Header.Set("Cache-Control", "no-cache")
 		c.File(filepath.Join(absDist, "index.html"))
 	})
 }
