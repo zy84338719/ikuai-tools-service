@@ -970,7 +970,14 @@ func sanitizeFilename(s string) string {
 func summarizeClientList(raw json.RawMessage) (summaryJSON string, topJSON string) {
 	var clients []map[string]any
 	if len(raw) > 0 {
-		_ = json.Unmarshal(raw, &clients)
+		if err := json.Unmarshal(raw, &clients); err != nil {
+			var wrapped struct {
+				Data []map[string]any `json:"data"`
+			}
+			if err2 := json.Unmarshal(raw, &wrapped); err2 == nil {
+				clients = wrapped.Data
+			}
+		}
 	}
 	wired, wireless := 0, 0
 	type ranked struct {
