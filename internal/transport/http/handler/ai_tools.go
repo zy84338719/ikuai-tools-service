@@ -279,6 +279,25 @@ func executeRawRouterTool(ctx context.Context, routerName, toolName, argsJSON st
 		b, _ := json.Marshal(res)
 		return string(b), nil
 
+	case "list_arp_bindings":
+		m := ikuai.GetRegistry().Get(routerName)
+		if m == nil {
+			return "", toolfail.New(toolfail.ClassNotFound, "router_missing", fmt.Sprintf("router %q not found", routerName))
+		}
+		kw := ""
+		var aArgs struct {
+			Keyword string `json:"keyword"`
+		}
+		if json.Unmarshal([]byte(argsJSON), &aArgs) == nil {
+			kw = strings.TrimSpace(aArgs.Keyword)
+		}
+		res, err := m.NetOps().ListARP(ctx, kw)
+		if err != nil {
+			return "", err
+		}
+		b, _ := json.Marshal(res)
+		return string(b), nil
+
 	case "list_wol_devices":
 		gdb := db.GetDB()
 		var devices []model.WOLDevice

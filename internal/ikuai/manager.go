@@ -352,6 +352,14 @@ func (m *Manager) Tools() *service.ToolsService {
 	return service.NewToolsService(m.ActionCaller())
 }
 
+// NetOps returns the standardized ikuai-api NetworkOpsService bound to this router manager.
+func (m *Manager) NetOps() *service.NetworkOpsService {
+	if m == nil {
+		return nil
+	}
+	return service.NewNetworkOpsService(m.ActionCaller())
+}
+
 func (m *Manager) Close() {
 	if m == nil {
 		return
