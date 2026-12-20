@@ -69,17 +69,24 @@ func buildOverviewPayload(ctx context.Context, m *ikuai.Manager) ([]byte, error)
 	}
 	resRaw, _ := fetchDirectResources(ctx, m, "hour", time.Now().Unix()-3600, time.Now().Unix())
 	ifacesRaw, _ := m.RawCall(ctx, "GET", "/monitoring/interfaces-traffic", nil, nil, false)
+	wanRaw, _ := m.RawCall(ctx, "GET", "/interfaces/wan-config", nil, nil, false)
+	lanRaw, _ := m.RawCall(ctx, "GET", "/interfaces/lan-config", nil, nil, false)
 	clientsRaw, _ := m.RawCall(ctx, "GET", "/monitoring/clients-online", map[string]string{"limit": "200"}, nil, false)
 	protosRaw, _ := m.RawCall(ctx, "GET", "/monitoring/protocols", nil, nil, false)
 	noticesRaw, _ := m.RawCall(ctx, "GET", "/log/notice", map[string]string{"limit": "5", "order": "desc", "order_by": "id"}, nil, false)
 
 	sum, top := summarizeClientList(clientsRaw)
+	combinedIfaces, _ := json.Marshal(map[string]any{
+		"traffic": parseJSONAny(stringOrEmpty(ifacesRaw)),
+		"wans":    parseJSONAny(stringOrEmpty(wanRaw)),
+		"lans":    parseJSONAny(stringOrEmpty(lanRaw)),
+	})
 	snap := &model.TelemetrySample{
 		RouterName:         m.Name(),
 		CollectedAt:        time.Now(),
 		SystemJSON:         stringOrEmpty(sysRaw),
 		ResourcesJSON:      stringOrEmpty(resRaw),
-		InterfacesJSON:     stringOrEmpty(ifacesRaw),
+		InterfacesJSON:     string(combinedIfaces),
 		ClientsSummaryJSON: sum,
 		TopClientsJSON:     top,
 		ProtocolsJSON:      stringOrEmpty(protosRaw),

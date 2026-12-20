@@ -73,13 +73,13 @@ func TestPendingActionLifecycleAndGuards(t *testing.T) {
 
 func TestObjectRefsPathMapping(t *testing.T) {
 	cases := map[string]string{
-		"ip":       "/objects/ip-objects/refs",
-		"mac":      "/objects/mac-objects/refs",
-		"port":     "/objects/port-objects/refs",
-		"domain":   "/objects/domain-objects/refs",
-		"ip6":      "/objects/ip6-objects/refs",
-		"proto":    "/objects/proto-objects/refs",
-		"time":     "/objects/time-objects/refs",
+		"ip":       "/ip-objects/ref",
+		"mac":      "/mac-objects/ref",
+		"port":     "/port-objects/ref",
+		"domain":   "/domain-objects/ref",
+		"ip6":      "/ip6-objects/ref",
+		"proto":    "/proto-objects/ref",
+		"time":     "/time-objects/ref",
 		"invalid":  "",
 	}
 	for k, want := range cases {
