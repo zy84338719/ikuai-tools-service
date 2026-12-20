@@ -15,25 +15,35 @@ jobs:
     name: Build, Vet & Test
     runs-on: ubuntu-latest
     steps:
-      # All dependencies (ikuai-api, ikuai_exporter, oekit) resolve from the
-      # module proxy at their published versions — no sibling checkouts needed.
-      - name: Checkout
+      - name: Checkout ikuai-tools-service
         uses: actions/checkout@v4
+        with:
+          path: ikuai-tools-service
+
+      - name: Checkout ikuai-agent
+        uses: actions/checkout@v4
+        with:
+          repository: zy84338719/ikuai-agent
+          path: ikuai-agent
 
       - name: Set up Go
         uses: actions/setup-go@v5
         with:
-          go-version: '1.25'
-          cache: true
+          go-version-file: ikuai-tools-service/go.mod
+          cache-dependency-path: ikuai-tools-service/go.sum
 
       - name: Download deps
+        working-directory: ikuai-tools-service
         run: go mod download
 
       - name: Build
+        working-directory: ikuai-tools-service
         run: go build ./...
 
       - name: Vet
+        working-directory: ikuai-tools-service
         run: go vet ./...
 
       - name: Test
+        working-directory: ikuai-tools-service
         run: go test -race -count=1 ./...

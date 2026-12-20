@@ -10,6 +10,7 @@ COPY ikuai-frontend/ ./
 RUN npm run build
 
 FROM golang:1.26-alpine AS backend
+ENV GOTOOLCHAIN=auto
 WORKDIR /src
 COPY ikuai-agent/go.mod ikuai-agent/go.sum ./ikuai-agent/
 COPY ikuai-agent/ ./ikuai-agent/
