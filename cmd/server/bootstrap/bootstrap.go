@@ -582,6 +582,13 @@ func registerAllRoutes(h *server.Hertz) {
 	vm.GET("/:id/logs", apihandler.GetVirtualMachineLogs)
 	vm.GET("/:id/console", apihandler.GetVirtualMachineConsoleInfo)
 
+	// Native iKuai 4.0 Disk & Partition management (disk_mgmt)
+	disk := v1.Group("/disks")
+	disk.GET("", apihandler.ListDisks)
+	disk.POST("/partition", apihandler.PartitionDisk)
+	disk.POST("/format", apihandler.FormatDiskPartition)
+	disk.POST("/bind", apihandler.BindDiskPartition)
+
 	sec := v1.Group("/security")
 	sec.GET("/advanced", apihandler.GetSecurityAdvanced)
 	sec.PUT("/advanced", apihandler.UpdateSecurityAdvanced)

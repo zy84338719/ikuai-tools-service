@@ -224,6 +224,18 @@ func executeRawRouterTool(ctx context.Context, routerName, toolName, argsJSON st
 		}
 		return string(raw), nil
 
+	case "list_disk_partitions":
+		m := ikuai.GetRegistry().Get(routerName)
+		if m == nil {
+			return "", toolfail.New(toolfail.ClassNotFound, "router_missing", fmt.Sprintf("router %q not found", routerName))
+		}
+		res, err := m.Disk().List(ctx)
+		if err != nil {
+			return "", err
+		}
+		b, _ := json.Marshal(res)
+		return string(b), nil
+
 	case "list_wol_devices":
 		gdb := db.GetDB()
 		var devices []model.WOLDevice

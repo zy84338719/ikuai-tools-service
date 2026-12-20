@@ -320,6 +320,14 @@ func (m *Manager) VM() *service.VMService {
 	return service.NewVMService(m.ActionCaller())
 }
 
+// Disk returns the standardized ikuai-api DiskService bound to this router manager.
+func (m *Manager) Disk() *service.DiskService {
+	if m == nil {
+		return nil
+	}
+	return service.NewDiskService(m.ActionCaller())
+}
+
 func (m *Manager) Close() {
 	if m == nil {
 		return

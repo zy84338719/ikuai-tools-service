@@ -115,6 +115,11 @@ func DefaultToolSpecs() map[string]ToolSpecMeta {
 			Parameters: schemaObj(map[string]any{}, nil),
 			RiskLevel: "read", ResourceTag: "qemu", RetrySafety: sideeffect.RetrySafetySafe,
 		},
+		"list_disk_partitions": {
+			Name: "list_disk_partitions", Description: "查询路由器物理磁盘、分区容量使用率、文件系统与业务用途绑定状态",
+			Parameters: schemaObj(map[string]any{}, nil),
+			RiskLevel: "read", ResourceTag: "disk", RetrySafety: sideeffect.RetrySafetySafe,
+		},
 		"list_wol_devices": {
 			Name: "list_wol_devices", Description: "查询已录入的远程开机 (WOL) 设备列表",
 			Parameters: schemaObj(map[string]any{}, nil),
@@ -209,7 +214,7 @@ func DefaultToolSpecs() map[string]ToolSpecMeta {
 // DefaultPolicy builds the iKuai toolgate/policy ruleset on top of policy.DefaultPolicy.
 func DefaultPolicy() *policy.Policy {
 	p := policy.DefaultPolicy()
-	readTools := []string{"get_overview", "list_online_clients", "list_port_mappings", "list_docker_containers", "list_virtual_machines", "list_wol_devices", "get_health_score"}
+	readTools := []string{"get_overview", "list_online_clients", "list_port_mappings", "list_docker_containers", "list_virtual_machines", "list_disk_partitions", "list_wol_devices", "get_health_score"}
 	p.Rules = append(p.Rules, policy.Rule{
 		ID:      "ikuai-readonly-auto",
 		OpTypes: []string{string(policy.OpToolCall)},
@@ -404,7 +409,7 @@ func (tc *ToolChain) PermGate() *permgate.Service { return tc.permSvc }
 func (tc *ToolChain) ToolSpecs() []rtchat.ToolSpec {
 	order := []string{
 		"get_overview", "list_online_clients", "list_port_mappings",
-		"list_docker_containers", "list_virtual_machines", "list_wol_devices", "get_health_score",
+		"list_docker_containers", "list_virtual_machines", "list_disk_partitions", "list_wol_devices", "get_health_score",
 		"block_client", "unblock_client", "kick_client",
 		"wake_wol", "create_port_mapping", "reconnect_wan",
 	}
