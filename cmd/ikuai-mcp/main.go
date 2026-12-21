@@ -19,6 +19,7 @@ import (
 	"os"
 	"os/signal"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 )
@@ -54,12 +55,11 @@ func main() {
 	var (
 		sessionID   string
 		protocolVer string
-		outMu       = make(chan struct{}, 1)
+		outMu       sync.Mutex
 	)
-	outMu <- struct{}{}
 	writeLine := func(b []byte) {
-		outMu <- struct{}{}
-		defer func() { <-outMu }()
+		outMu.Lock()
+		defer outMu.Unlock()
 		_, _ = os.Stdout.Write(append(bytes.TrimSpace(b), '\n'))
 	}
 
@@ -205,7 +205,10 @@ func extractSSEMessages(body []byte) [][]byte {
 	var cur bytes.Buffer
 	flush := func() {
 		if cur.Len() > 0 {
-			msgs = append(msgs, bytes.TrimSpace(cur.Bytes()))
+			trimmed := bytes.TrimSpace(cur.Bytes())
+			cp := make([]byte, len(trimmed))
+			copy(cp, trimmed)
+			msgs = append(msgs, cp)
 			cur.Reset()
 		}
 	}
