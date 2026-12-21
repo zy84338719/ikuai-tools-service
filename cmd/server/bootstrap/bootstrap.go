@@ -405,6 +405,16 @@ func registerAllRoutes(h *server.Hertz) {
 	chat.GET("/traces", apihandler.GetAgentTrace)
 	chat.POST("/sessions/:id/steer", apihandler.SteerAgentSession)
 
+	// ── Model Context Protocol (MCP) Streamable HTTP Server ──
+	mcpHandler := apihandler.MCPServerHandler()
+	h.GET("/api/v1/mcp", mcpHandler)
+	h.POST("/api/v1/mcp", mcpHandler)
+	h.DELETE("/api/v1/mcp", mcpHandler)
+	h.HEAD("/api/v1/mcp", mcpHandler)
+	mcpMeta := h.Group("/api/v1/mcp")
+	mcpMeta.GET("/info", apihandler.GetMCPInfo)
+	mcpMeta.POST("/selfcheck", apihandler.RunMCPSelfCheck)
+
 	// ── Portal branding & announcements ──
 	portal := h.Group("/api/v1/portal")
 	portal.GET("/site", apihandler.GetPortalSite)

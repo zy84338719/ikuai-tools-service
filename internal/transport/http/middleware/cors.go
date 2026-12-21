@@ -29,8 +29,8 @@ func CORS(origins []string) app.HandlerFunc {
 	return cors.New(cors.Config{
 		AllowOrigins: allowOrigins,
 		AllowMethods: []string{"GET", "POST", "PUT", "DELETE", "OPTIONS", "PATCH"},
-		AllowHeaders: []string{"Origin", "Content-Type", "Authorization", "X-Requested-With", "X-API-Key"},
-		ExposeHeaders: []string{"Content-Length", "Content-Type"},
+		AllowHeaders:  []string{"Origin", "Content-Type", "Accept", "Authorization", "X-Requested-With", "X-API-Key", "Mcp-Session-Id", "Mcp-Protocol-Version"},
+		ExposeHeaders: []string{"Content-Length", "Content-Type", "Mcp-Session-Id", "Mcp-Protocol-Version"},
 		MaxAge:        24 * time.Hour,
 	})
 }

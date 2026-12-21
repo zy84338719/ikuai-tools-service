@@ -2,6 +2,8 @@ package middleware
 
 import (
 	"context"
+	"encoding/json"
+	"net/url"
 	"strings"
 	"time"
 
@@ -30,6 +32,9 @@ func Audit() app.HandlerFunc {
 		}
 
 		path := string(c.URI().Path())
+		if path == "/api/v1/mcp" {
+			path = enrichMCPAuditPath(path, c.Request.Body())
+		}
 		reqID := string(c.GetHeader(headerRequestID))
 		actor := actorOf(c)
 		routerID := routerIDOf(path)
@@ -82,6 +87,29 @@ var resourceGroups = map[string]bool{
 
 func isResourceGroup(seg string) bool {
 	return resourceGroups[seg]
+}
+
+// enrichMCPAuditPath appends JSON-RPC method and tool name (never arguments) so
+// MCP invocations appear meaningfully in audit logs without leaking sensitive data.
+func enrichMCPAuditPath(path string, body []byte) string {
+	if len(body) == 0 || len(body) > 64*1024 {
+		return path
+	}
+	var env struct {
+		Method string `json:"method"`
+		Params struct {
+			Name string `json:"name"`
+		} `json:"params"`
+	}
+	if err := json.Unmarshal(body, &env); err != nil || env.Method == "" {
+		return path
+	}
+	q := url.Values{}
+	q.Set("method", env.Method)
+	if env.Method == "tools/call" && env.Params.Name != "" {
+		q.Set("tool", env.Params.Name)
+	}
+	return path + "?" + q.Encode()
 }
 
 func recordAudit(actor, method, path, routerID string, status int, reqID, ip string) {

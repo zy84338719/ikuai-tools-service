@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	stderrors "errors"
 	"fmt"
+	"sort"
 	"strings"
 	"time"
 
@@ -43,9 +44,10 @@ type ExecutionContext struct {
 	CallID                string
 	SessionID             string
 	RouterID              string
-	Caller                string // "llm_react" | "sop_workflow" | "human_confirm"
+	Caller                string // "llm_react" | "sop_workflow" | "mcp" | "human_confirm"
 	AllowWriteDirect      bool   // true ONLY for explicit human confirmation
 	NeutralizedInjections int
+	RefusedStages         []invoke.StageResult
 }
 
 type execCtxKey struct{}
@@ -284,27 +286,52 @@ func CleanStr(v any) string {
 // NewToolChain constructs the non-bypassable invoke.Chain integrating:
 // registry → toolgate/policy → arg_guard → permgate & human approval gate → retry/redact/fence handler.
 func NewToolChain(specs map[string]ToolSpecMeta, rawHandler func(ctx context.Context, routerID string, name string, argsJSON string) (string, error)) (*ToolChain, error) {
+	return NewToolChainWithPolicy(DefaultPolicy(), specs, rawHandler)
+}
+
+// NewToolChainWithPolicy constructs a non-bypassable invoke.Chain with an explicit
+// policy ruleset and tool spec registry (e.g., for the MCP server surface).
+func NewToolChainWithPolicy(
+	p *policy.Policy,
+	specs map[string]ToolSpecMeta,
+	rawHandler func(ctx context.Context, routerID string, name string, argsJSON string) (string, error),
+) (*ToolChain, error) {
 	if specs == nil {
 		specs = DefaultToolSpecs()
 	}
-	gate := policy.NewGate(DefaultPolicy(), nil)
+	if p == nil {
+		p = DefaultPolicy()
+	}
+	gate := policy.NewGate(p, nil)
 	permSvc := &permgate.Service{}
 	auditLog := audit.New(logx.NewAuditLogger("ikuai-agent-audit"), "ikuai-agent")
+
+	recordStageRefusal := func(ctx context.Context, stage, reason string) {
+		if meta := ExecMetaFrom(ctx); meta != nil {
+			meta.RefusedStages = append(meta.RefusedStages, invoke.StageResult{
+				Stage:  stage,
+				Allow:  false,
+				Reason: reason,
+			})
+		}
+	}
 
 	// Stage 1: Registry & Risk Policy (rejects unknown tools).
 	registryStage := invoke.StageFunc{
 		StageName: "registry_and_risk",
-		Fn: func(_ context.Context, c invoke.Call) (invoke.Verdict, error) {
+		Fn: func(ctx context.Context, c invoke.Call) (invoke.Verdict, error) {
 			if _, ok := specs[c.Name]; !ok {
 				auditLog.Log(audit.Action("tool_refused"), "tool", c.Name, "server", c.Server, "reason", "unregistered")
-				return invoke.Verdict{Allow: false, Reason: "unregistered tool: " + c.Name, Retryable: false}, nil
+				reason := "unregistered tool: " + c.Name
+				recordStageRefusal(ctx, "registry_and_risk", reason)
+				return invoke.Verdict{Allow: false, Reason: reason, Retryable: false}, nil
 			}
 			return invoke.Verdict{Allow: true, Reason: "registered"}, nil
 		},
 	}
 
 	// Stage 2: oagentkit/toolgate/policy non-bypassable audit stage.
-	// Autonomous callers (LLM / SOP) are gated by policy.AuditGate so mutating
+	// Autonomous callers (LLM / SOP / MCP) are gated by policy.AuditGate so mutating
 	// tools hit the mutating redline; explicit human_confirm calls are gated by
 	// Stage 4 (human_approval_gate) + audited via obs/audit.
 	policyStage := invoke.StageFunc{
@@ -324,9 +351,11 @@ func NewToolChain(specs map[string]ToolSpecMeta, rawHandler func(ctx context.Con
 				auditLog.Log(audit.Action("tool_policy"), "tool", c.Name, "verdict", string(dec.Verdict), "decider", string(dec.Decider), "rule", dec.RuleID, "reason", dec.Reason)
 			}
 			if dec.Verdict == policy.VerdictDeny {
+				recordStageRefusal(ctx, "audit_gate", dec.Reason)
 				return invoke.Verdict{Allow: false, Reason: dec.Reason, Retryable: false}, nil
 			}
 			if dec.Verdict == policy.VerdictNeedHuman && !isHumanConfirmed {
+				recordStageRefusal(ctx, "audit_gate", dec.Reason)
 				return invoke.Verdict{Allow: false, Reason: dec.Reason, Retryable: false}, nil
 			}
 			return invoke.Verdict{Allow: true, Reason: string(dec.Verdict)}, nil
@@ -336,7 +365,7 @@ func NewToolChain(specs map[string]ToolSpecMeta, rawHandler func(ctx context.Con
 	// Stage 3: Static Argument Validation.
 	argStage := invoke.StageFunc{
 		StageName: "arg_guard",
-		Fn: func(_ context.Context, c invoke.Call) (invoke.Verdict, error) {
+		Fn: func(ctx context.Context, c invoke.Call) (invoke.Verdict, error) {
 			spec, ok := specs[c.Name]
 			if !ok || spec.Validate == nil {
 				return invoke.Verdict{Allow: true, Reason: "no_extra_schema"}, nil
@@ -344,17 +373,19 @@ func NewToolChain(specs map[string]ToolSpecMeta, rawHandler func(ctx context.Con
 			args := map[string]any{}
 			if strings.TrimSpace(c.Args) != "" {
 				if err := json.Unmarshal([]byte(c.Args), &args); err != nil {
+					recordStageRefusal(ctx, "arg_guard", "invalid JSON arguments")
 					return invoke.Verdict{Allow: false, Reason: "invalid JSON arguments", Retryable: false}, nil
 				}
 			}
 			if err := spec.Validate(args); err != nil {
+				recordStageRefusal(ctx, "arg_guard", err.Error())
 				return invoke.Verdict{Allow: false, Reason: err.Error(), Retryable: false}, nil
 			}
 			return invoke.Verdict{Allow: true, Reason: "schema_ok"}, nil
 		},
 	}
 
-	// Stage 4: Human Confirmation Gate (structurally prevents LLM from executing write tools directly).
+	// Stage 4: Human Confirmation Gate (structurally prevents LLM/MCP from executing write tools directly).
 	approvalStage := invoke.StageFunc{
 		StageName: "human_approval_gate",
 		Fn: func(ctx context.Context, c invoke.Call) (invoke.Verdict, error) {
@@ -365,7 +396,9 @@ func NewToolChain(specs map[string]ToolSpecMeta, rawHandler func(ctx context.Con
 			meta := ExecMetaFrom(ctx)
 			if meta == nil || !meta.AllowWriteDirect || meta.Caller != "human_confirm" {
 				auditLog.Log(audit.Action("tool_pending_approval"), "tool", c.Name, "server", c.Server, "caller", c.Caller)
-				return invoke.Verdict{Allow: false, Reason: "write tool requires explicit human confirmation", Retryable: false}, nil
+				reason := "write tool requires explicit human confirmation"
+				recordStageRefusal(ctx, "human_approval_gate", reason)
+				return invoke.Verdict{Allow: false, Reason: reason, Retryable: false}, nil
 			}
 			return invoke.Verdict{Allow: true, Reason: "human_confirmed"}, nil
 		},
@@ -396,16 +429,21 @@ func NewToolChain(specs map[string]ToolSpecMeta, rawHandler func(ctx context.Con
 			return invoke.Result{}, wrapped
 		}
 
-		// Scrub any accidental credentials before returning to LLM or audit log.
+		// Scrub any accidental credentials before returning to LLM, MCP client, or audit log.
 		safeOut := logredact.Redact(out)
 
-		// Human-confirmed execution returns concise plain result; LLM/SOP reads enforce budget + injection fence.
+		// Human-confirmed or MCP JSON callers receive redacted, injection-sanitized
+		// text without internal <system-reminder> XML wrappers, while LLM/SOP callers
+		// enforce full prompt-injection fencing + injectband channel wrapping.
 		meta := ExecMetaFrom(ctx)
-		if meta != nil && meta.Caller == "human_confirm" {
+		if meta != nil && (meta.Caller == "human_confirm" || meta.Caller == "mcp") {
+			if meta.Caller == "mcp" {
+				safeOut = injectband.SanitizeBody(safeOut)
+			}
 			if len(safeOut) > MaxToolResultBytes {
 				safeOut = safeOut[:MaxToolResultBytes] + "\n...(truncated)"
 			}
-			auditLog.Log(audit.Action("tool_executed"), "tool", c.Name, "server", c.Server, "bytes", len(safeOut))
+			auditLog.Log(audit.Action("tool_executed"), "tool", c.Name, "server", c.Server, "bytes", len(safeOut), "caller", meta.Caller)
 			return invoke.Result{Text: safeOut}, nil
 		}
 
@@ -529,6 +567,22 @@ func (tc *ToolChain) Spec(name string) (ToolSpecMeta, bool) {
 	return s, ok
 }
 
+// OrderedToolNames returns registered tool names sorted read-only first, then lexicographically.
+func (tc *ToolChain) OrderedToolNames() []string {
+	reads := make([]string, 0, len(tc.specs))
+	writes := make([]string, 0, len(tc.specs))
+	for name, spec := range tc.specs {
+		if spec.RiskLevel == "write" {
+			writes = append(writes, name)
+		} else {
+			reads = append(reads, name)
+		}
+	}
+	sort.Strings(reads)
+	sort.Strings(writes)
+	return append(reads, writes...)
+}
+
 // Do executes a tool call through the non-bypassable chain, captures the exact
 // invoke.Record (guaranteed exactly one record per invocation), and persists
 // it into the durable AIInvocationLog journal.
@@ -562,10 +616,15 @@ func (tc *ToolChain) Do(ctx context.Context, call invoke.Call) (invoke.Result, i
 		OutBytes: len(res.Text),
 	}
 	if err != nil {
-		var deny *invoke.DenyError
-		if stderrors.As(err, &deny) {
+		if len(meta.RefusedStages) > 0 {
 			captured.Allowed = false
-			captured.Stages = []invoke.StageResult{{Stage: deny.Stage, Allow: false, Reason: deny.Reason}}
+			captured.Stages = append([]invoke.StageResult(nil), meta.RefusedStages...)
+		} else {
+			var deny *invoke.DenyError
+			if stderrors.As(err, &deny) {
+				captured.Allowed = false
+				captured.Stages = []invoke.StageResult{{Stage: deny.Stage, Allow: false, Reason: deny.Reason}}
+			}
 		}
 	}
 
@@ -584,7 +643,7 @@ func persistInvocationJournal(ctx context.Context, tc *ToolChain, meta *Executio
 	retryable := false
 	detail := ""
 
-	if rec.Refused() {
+	if rec.Refused() || !rec.Allowed {
 		status = "refused"
 		detail = logredact.Redact(rec.Err.Error())
 		if spec.RiskLevel == "write" && !meta.AllowWriteDirect {
