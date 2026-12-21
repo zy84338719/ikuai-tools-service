@@ -182,6 +182,77 @@ func TestTimedClientBlockAndAutoExpiry(t *testing.T) {
 	if cOk.Response.StatusCode() != http.StatusOK || !strings.Contains(string(cOk.Response.Body()), `"score":99`) {
 		t.Fatalf("expected 200 after repeated 404s (breaker must stay closed), got %d body=%s", cOk.Response.StatusCode(), string(cOk.Response.Body()))
 	}
+
+	// 6. Verify GetSpeedtest & StartSpeedtest use Action API (/Action/call) instead of v4 REST /speedtest.
+	var startedIface string
+	speedSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Path == "/api/v4.0/speedtest" || r.URL.Path == "/api/v4.0/speedtest:start" {
+			w.WriteHeader(http.StatusNotFound)
+			_, _ = w.Write([]byte("404 page not found"))
+			return
+		}
+		if r.URL.Path == "/Action/call" {
+			var req struct {
+				FuncName string         `json:"func_name"`
+				Action   string         `json:"action"`
+				Param    map[string]any `json:"param"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			switch req.FuncName + "." + req.Action {
+			case "speedtest.show":
+				w.WriteHeader(http.StatusOK)
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"code": 0, "message": "Success",
+					"results": map[string]any{
+						"interface": []map[string]any{{"interface": "wan1", "isp": "CUCC", "ip": "114.244.79.71"}},
+						"recent_data": map[string]any{"data": []any{}},
+					},
+				})
+			case "speedtest.start":
+				startedIface, _ = req.Param["interface"].(string)
+				w.WriteHeader(http.StatusOK)
+				_ = json.NewEncoder(w).Encode(map[string]any{"code": 0, "message": "Success"})
+			default:
+				w.WriteHeader(http.StatusOK)
+				_ = json.NewEncoder(w).Encode(map[string]any{"code": 0, "message": "Success"})
+			}
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+		_ = json.NewEncoder(w).Encode(map[string]any{"code": 0, "message": "Success"})
+	}))
+	defer speedSrv.Close()
+
+	mSp, err := ikuai.BuildFromRouter(ikuai.RouterSpec{
+		Name: "speedtest-router", Mode: "direct", BaseURL: speedSrv.URL, Token: "tok", Insecure: true, Timeout: 5,
+	})
+	if err != nil {
+		t.Fatalf("build speedtest manager: %v", err)
+	}
+	ikuai.GetRegistry().Add("speedtest-router", mSp)
+	defer ikuai.GetRegistry().Remove("speedtest-router")
+
+	cSpGet := app.NewContext(0)
+	cSpGet.Request.Header.Set("X-Ikuai-Router", "speedtest-router")
+	cSpGet.Request.SetRequestURI("/api/v1/ikuai/speedtest-router/tools/speedtest")
+	GetSpeedtest(context.Background(), cSpGet)
+	if cSpGet.Response.StatusCode() != http.StatusOK || !strings.Contains(string(cSpGet.Response.Body()), `"wan1"`) {
+		t.Fatalf("expected 200 speedtest info via Action API, got %d %s", cSpGet.Response.StatusCode(), string(cSpGet.Response.Body()))
+	}
+
+	cSpBody := `{"interface":"wan2"}`
+	cSpStart := app.NewContext(0)
+	cSpStart.Request.Header.Set("X-Ikuai-Router", "speedtest-router")
+	cSpStart.Request.Header.SetMethod(http.MethodPost)
+	cSpStart.Request.SetRequestURI("/api/v1/ikuai/speedtest-router/tools/speedtest")
+	cSpStart.Request.Header.SetContentTypeBytes([]byte("application/json"))
+	cSpStart.Request.Header.SetContentLength(len(cSpBody))
+	cSpStart.Request.SetBodyString(cSpBody)
+	StartSpeedtest(context.Background(), cSpStart)
+	if cSpStart.Response.StatusCode() != http.StatusOK || startedIface != "wan2" {
+		t.Fatalf("expected 200 speedtest.start for wan2, got status=%d iface=%s body=%s", cSpStart.Response.StatusCode(), startedIface, string(cSpStart.Response.Body()))
+	}
 }
 
 func TestOverviewFallsBackToSystemLogsWhenNoticeEmpty(t *testing.T) {

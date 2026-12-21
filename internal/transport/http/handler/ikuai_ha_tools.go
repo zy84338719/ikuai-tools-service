@@ -207,11 +207,9 @@ func GetToolsEvents(ctx context.Context, c *app.RequestContext) {
 // ── Toolbox: Speedtest, Wake-on-LAN, WAN Reconnect, Advanced Switches ─────────
 
 func GetSpeedtest(ctx context.Context, c *app.RequestContext) {
-	m := managerFor(c)
-	if m == nil {
-		return
-	}
-	rawCall(ctx, c, "GET", "/speedtest", map[string]string{"TYPE": "recent_data"}, nil)
+	runRouterAction(c, func(m *ikuai.Manager) (map[string]any, error) {
+		return m.Tools().GetSpeedtestInfo(ctx)
+	})
 }
 
 func StartSpeedtest(ctx context.Context, c *app.RequestContext) {
@@ -219,11 +217,16 @@ func StartSpeedtest(ctx context.Context, c *app.RequestContext) {
 		Interface string `json:"interface"`
 	}
 	_ = c.BindAndValidate(&req)
-	if strings.TrimSpace(req.Interface) == "" {
-		req.Interface = "wan1"
+	iface := strings.TrimSpace(req.Interface)
+	if iface == "" {
+		iface = "wan1"
 	}
-	rawCall(ctx, c, "POST", "/speedtest:start", nil, map[string]any{
-		"interface": strings.TrimSpace(req.Interface),
+	if isDryRun(c) {
+		writeDryRunAction(ctx, c, "speedtest", "start", map[string]any{"interface": iface})
+		return
+	}
+	runRouterAction(c, func(m *ikuai.Manager) (map[string]any, error) {
+		return m.Tools().StartSpeedtest(ctx, []string{iface})
 	})
 }
 
