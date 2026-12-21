@@ -374,6 +374,26 @@ func (m *Manager) Close() {
 	}
 }
 
+func isBreakerAcceptableErr(err error) bool {
+	if err == nil {
+		return true
+	}
+	if stderrors.Is(err, context.Canceled) || stderrors.Is(err, context.DeadlineExceeded) {
+		return true
+	}
+	var apiErr *ikuaiapi.APIError
+	if stderrors.As(err, &apiErr) {
+		if apiErr.IsNotFound() || (apiErr.HTTPStatus >= 400 && apiErr.HTTPStatus < 500) {
+			return true
+		}
+		switch apiErr.Code {
+		case 3001, 3007, 1008, 10014:
+			return true
+		}
+	}
+	return false
+}
+
 // RawCall executes a v4 HTTP request transparently over Direct mode (with circuit
 // breaker) or via the paired cross-network ikuai-agent bidirectional stream.
 func (m *Manager) RawCall(
@@ -404,11 +424,8 @@ func (m *Manager) RawCall(
 		return nil, ErrNotConnected
 	}
 
-	var (
-		out           json.RawMessage
-		nonBreakerErr error
-	)
-	err := m.breaker.Do(ctx, func() error {
+	var out json.RawMessage
+	err := m.breaker.DoWithAcceptable(ctx, func() error {
 		callCtx := ctx
 		if dryRun {
 			b, _ := json.Marshal(map[string]any{
@@ -437,21 +454,10 @@ func (m *Manager) RawCall(
 		default:
 			return fmt.Errorf("unsupported method %s", method)
 		}
-		if callErr != nil {
-			var apiErr *ikuaiapi.APIError
-			if stderrors.As(callErr, &apiErr) && apiErr.IsNotFound() {
-				// Never trip the router-wide circuit breaker for an unsupported endpoint (404).
-				nonBreakerErr = callErr
-				return nil
-			}
-		}
 		return callErr
-	})
+	}, isBreakerAcceptableErr)
 	if err != nil {
 		return nil, err
-	}
-	if nonBreakerErr != nil {
-		return nil, nonBreakerErr
 	}
 	return out, nil
 }
@@ -499,27 +505,16 @@ func (m *Manager) SessionActionCall(ctx context.Context, funcName, action string
 	if m.actionClient == nil {
 		return nil, ErrNotConnected
 	}
-	var (
-		raw           json.RawMessage
-		nonBreakerErr error
-	)
-	err := m.breaker.Do(ctx, func() error {
+	var raw json.RawMessage
+	err := m.breaker.DoWithAcceptable(ctx, func() error {
 		var callErr error
 		raw, callErr = m.actionClient.CallAction(ctx, funcName, action, param)
-		if callErr != nil {
-			var apiErr *ikuaiapi.APIError
-			if stderrors.As(callErr, &apiErr) && apiErr.IsNotFound() {
-				// Never trip the router-wide circuit breaker for an unsupported endpoint (404).
-				nonBreakerErr = callErr
-				return nil
-			}
-		}
 		return callErr
-	})
+	}, isBreakerAcceptableErr)
 	if err != nil {
 		return nil, err
 	}
-	return raw, nonBreakerErr
+	return raw, nil
 }
 
 // EnsureRouterByName resolves a manager by name.
