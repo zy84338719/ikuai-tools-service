@@ -54,7 +54,7 @@ log:
 
 app:
   name: "ikuai-tools-service"
-  version: "2.0.0"
+  version: "2.1.0"
 
 # Leave empty in trusted LAN debug mode; set strong key for release mode.
 auth:

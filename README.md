@@ -1,6 +1,6 @@
 # ikuai-tools-service
 
-> iKuai 路由器统一管理服务：多路由器管理、防火墙/分流规则编排、定时同步、Prometheus 监控、Web 管理界面。基于 [ikuai-api](../ikuai-api) v4-only SDK（仅支持 iKuai v4 + 个人 API 令牌）。
+> iKuai 路由器统一管理服务：多路由器管理、防火墙/分流规则编排、定时同步、Prometheus 监控、Web 管理界面。基于 [ikuai-api](https://github.com/zy84338719/ikuai-api) v4-only SDK（仅支持 iKuai v4 + 个人 API 令牌）。
 
 ## 特性
 
@@ -8,9 +8,9 @@
 - **RESTful 多实例 API**: 所有资源按 `/api/v1/ikuai/:router_id/...` 寻址，每台路由器资源独立
 - **鉴权与审计**: API Key 鉴权（`Authorization: Bearer` / `X-API-Key`），所有写操作记录到审计表
 - **分流自动化**: custom_isp / stream_domain 定时同步，按路由器隔离执行，执行历史持久化（变更/失败/耗时）
-- **可观测性**: 结构化日志（zap + 请求 ID 链路）、内嵌 Prometheus exporter（带 router 标签）、真实健康探针
+- **可观测性**: 结构化日志（oekit/logx + 请求 ID 链路）、内嵌 Prometheus exporter（带 router 标签）、真实健康探针（含 Nacos 注册状态）
 - **Web 管理界面**: 内嵌 `/ui`，路由器切换、规则查看、手动触发同步、路由器增删
-- **全栈技术**: CloudWeGo Hertz + GORM（SQLite/MySQL/PostgreSQL）+ Redis + gocron + zap
+- **全栈技术**: CloudWeGo Hertz + Kitex + GORM（SQLite/MySQL/PostgreSQL）+ Redis + oekit（bootstrap/logx/timertask/middleware）
 
 ## 快速开始
 
@@ -135,7 +135,7 @@ job（定时）→ Registry.Names() 遍历每台路由器 → SyncCustomISP/Sync
 
 ### Docker
 
-单仓库标准构建（依赖 ikuai-api v1.3.0 / ikuai_exporter v1.0.1 / oekit 均从 module proxy 按正式版本解析）：
+单仓库标准构建（依赖 ikuai-api v1.7.0 / ikuai_exporter v1.0.1 / oekit 均从 module proxy 按正式版本解析）：
 
 ```bash
 docker build -t ikuai-tools-service .
@@ -156,7 +156,7 @@ docker run -d -p 9997:9997 -p 9100:9100 \
 
 ```bash
 cat > go.work <<'EOF'
-go 1.26.0
+go 1.27.5
 
 use .
 
@@ -168,10 +168,10 @@ EOF
 ## 技术栈
 
 - [CloudWeGo Hertz](https://github.com/cloudwego/hertz) — HTTP 框架
-- [ikuai-api](../ikuai-api) — iKuai v4 SDK
+- [CloudWeGo Kitex](https://github.com/cloudwego/kitex) — AgentGateway 双向流 RPC
+- [ikuai-api](https://github.com/zy84338719/ikuai-api) — iKuai v4 SDK
 - [GORM](https://gorm.io/) — ORM（SQLite/MySQL/PostgreSQL）
-- [gocron](https://github.com/go-co-op/gocron) — 定时任务
-- [zap](https://github.com/uber-go/zap) — 结构化日志
+- [oekit](https://oekit.github.io/) — 应用基建（bootstrap 生命周期 / logx 日志 / timertask 定时任务 / registry Nacos 注册发现 / middleware 中间件栈）
 - [Prometheus client_golang](https://github.com/prometheus/client_golang) — 指标
 
 ## 代码生成（IDL 驱动）

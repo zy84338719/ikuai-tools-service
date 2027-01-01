@@ -109,7 +109,7 @@ type LogConfig struct {
 
 type AppConfig struct {
 	Name    string `yaml:"name" default:"ikuai-tools-service"`
-	Version string `yaml:"version" default:"2.0.0"`
+	Version string `yaml:"version" default:"2.1.0"`
 }
 
 type IKuaiConfig struct {
@@ -446,7 +446,7 @@ func Default() *Config {
 		},
 		App: AppConfig{
 			Name:    "ikuai-tools-service",
-			Version: "2.0.0",
+			Version: "2.1.0",
 		},
 		IKuai: IKuaiConfig{
 			Insecure: true,
