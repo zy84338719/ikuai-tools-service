@@ -38,7 +38,15 @@ log:
 app:
   name: "My App"
   version: "1.0.0"
+
+# Nacos 注册发现 + 远程配置（oekit registry/nacos），addr 留空即关闭
+nacos:
+  addr: ""
+  data_id: ""
 ```
+
+配置加载走 oekit `core/config`（严格模式：未知键拒载；`default`/`options`/`range` tag 校验），
+并支持 `NACOS_ADDR`、`DB_PASSWORD` 等环境变量覆盖（env 优先于文件）。
 
 ## 环境配置
 

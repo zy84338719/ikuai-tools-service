@@ -1,6 +1,13 @@
 package middleware
 
-import "testing"
+import (
+	"context"
+	"testing"
+
+	"github.com/cloudwego/hertz/pkg/app"
+	"github.com/cloudwego/hertz/pkg/app/server"
+	"github.com/cloudwego/hertz/pkg/common/ut"
+)
 
 func TestRouterIDOf(t *testing.T) {
 	tests := []struct {
@@ -37,5 +44,41 @@ func TestIsPublic(t *testing.T) {
 		if isPublic(p) {
 			t.Errorf("isPublic(%q) = true, want false", p)
 		}
+	}
+}
+
+func TestAuthDynamicKey(t *testing.T) {
+	key := "old-key"
+	h := server.New(server.WithHostPorts("127.0.0.1:0"))
+	h.Use(Auth(func() string { return key }))
+	h.GET("/api/v1/protected", func(_ context.Context, c *app.RequestContext) {
+		c.String(200, "ok")
+	})
+
+	w := ut.PerformRequest(h.Engine, "GET", "/api/v1/protected", nil,
+		ut.Header{Key: "X-API-Key", Value: "old-key"})
+	if w.Code != 200 {
+		t.Fatalf("old key rejected: %d", w.Code)
+	}
+
+	// Rotate the key at runtime (config hot-reload path): the middleware must
+	// pick up the new value without reconstruction.
+	key = "new-key"
+	w = ut.PerformRequest(h.Engine, "GET", "/api/v1/protected", nil,
+		ut.Header{Key: "X-API-Key", Value: "old-key"})
+	if w.Code != 401 {
+		t.Fatalf("stale key accepted after rotation: %d", w.Code)
+	}
+	w = ut.PerformRequest(h.Engine, "GET", "/api/v1/protected", nil,
+		ut.Header{Key: "X-API-Key", Value: "new-key"})
+	if w.Code != 200 {
+		t.Fatalf("rotated key rejected: %d", w.Code)
+	}
+
+	// Empty key disables auth entirely.
+	key = ""
+	w = ut.PerformRequest(h.Engine, "GET", "/api/v1/protected", nil)
+	if w.Code != 200 {
+		t.Fatalf("empty key should disable auth, got %d", w.Code)
 	}
 }

@@ -27,9 +27,9 @@ import (
 
 // TelemetryEvent is pushed to SSE subscribers whenever an Agent reports fresh telemetry.
 type TelemetryEvent struct {
-	RouterName string `json:"router_name"`
-	AgentID    string `json:"agent_id"`
-	Backfill   bool   `json:"backfill"`
+	RouterName string                 `json:"router_name"`
+	AgentID    string                 `json:"agent_id"`
+	Backfill   bool                   `json:"backfill"`
 	Sample     *model.TelemetrySample `json:"sample"`
 }
 
@@ -56,11 +56,11 @@ type Hub struct {
 	rpcTimeout         time.Duration
 	logger             logx.Logger
 
-	mu         sync.RWMutex
-	sessions   map[string]*liveSession       // agentID -> live session
-	byRouter   map[string]string             // routerName -> agentID
-	pending    map[string]*pendingCall       // reqID -> response waiter
-	subs       map[string]map[chan TelemetryEvent]struct{} // routerName -> subscribers
+	mu       sync.RWMutex
+	sessions map[string]*liveSession                     // agentID -> live session
+	byRouter map[string]string                           // routerName -> agentID
+	pending  map[string]*pendingCall                     // reqID -> response waiter
+	subs     map[string]map[chan TelemetryEvent]struct{} // routerName -> subscribers
 }
 
 // New creates a Hub and wires it into ikuai.SetAgentDispatcher.
@@ -78,7 +78,7 @@ func New(defaultIntervalSec, viewerIntervalSec, rpcTimeoutSec int) *Hub {
 		defaultIntervalSec: defaultIntervalSec,
 		viewerIntervalSec:  viewerIntervalSec,
 		rpcTimeout:         time.Duration(rpcTimeoutSec) * time.Second,
-		logger:             logx.NewStdLogger("ikuai-agent-hub", logx.LevelInfo),
+		logger:             logx.NewStdLogger("ikuai-agent-hub", logx.WithStdLevel(logx.LevelInfo)),
 		sessions:           make(map[string]*liveSession),
 		byRouter:           make(map[string]string),
 		pending:            make(map[string]*pendingCall),
@@ -441,12 +441,12 @@ func (h *Hub) handleHeartbeat(ctx context.Context, sess *liveSession, hb *agent.
 	now := time.Now()
 	if gdb := db.GetDB(); gdb != nil {
 		updates := map[string]any{
-			"router_online":    hb.RouterOnline,
+			"router_online":     hb.RouterOnline,
 			"router_latency_ms": hb.RouterLatencyMs,
-			"buffered_reports": int(hb.BufferedReports),
-			"uptime_sec":       hb.UptimeSec,
-			"last_seen_at":     now,
-			"updated_at":       now,
+			"buffered_reports":  int(hb.BufferedReports),
+			"uptime_sec":        hb.UptimeSec,
+			"last_seen_at":      now,
+			"updated_at":        now,
 		}
 		if hb.RouterVersion != "" {
 			updates["router_version"] = hb.RouterVersion

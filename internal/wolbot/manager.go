@@ -35,7 +35,7 @@ type Manager struct {
 
 func NewManager(wakeFn ActionWakeFunc, logger logx.Logger) *Manager {
 	if logger == nil {
-		logger = logx.NewStdLogger("wol-manager", logx.LevelInfo)
+		logger = logx.NewStdLogger("wol-manager", logx.WithStdLevel(logx.LevelInfo))
 	}
 	return &Manager{
 		wakeFn:    wakeFn,
@@ -210,8 +210,8 @@ type wolError string
 func (e wolError) Error() string { return string(e) }
 
 const (
-	ErrNoTargets             wolError = "尚未登记任何 WOL 设备"
-	ErrAmbiguousBemfaTarget  wolError = "登记了多台设备但未在小爱同学配置中指定默认唤醒设备"
+	ErrNoTargets            wolError = "尚未登记任何 WOL 设备"
+	ErrAmbiguousBemfaTarget wolError = "登记了多台设备但未在小爱同学配置中指定默认唤醒设备"
 )
 
 func ErrTargetNotFound(name string) error {

@@ -40,14 +40,14 @@ type WeComBotCred struct {
 
 // WeComBotView is a secret-masked representation exposed to the Web UI.
 type WeComBotView struct {
-	Label       string `json:"label"`
-	BotID       string `json:"bot_id"`
-	SecretMask  string `json:"secret_mask"`
-	Connected   bool   `json:"connected"`
-	Subscribed  bool   `json:"subscribed"`
-	LastError   string `json:"last_error"`
-	MsgCount    int64  `json:"msg_count"`
-	LastMsgAt   string `json:"last_msg_at"`
+	Label      string `json:"label"`
+	BotID      string `json:"bot_id"`
+	SecretMask string `json:"secret_mask"`
+	Connected  bool   `json:"connected"`
+	Subscribed bool   `json:"subscribed"`
+	LastError  string `json:"last_error"`
+	MsgCount   int64  `json:"msg_count"`
+	LastMsgAt  string `json:"last_msg_at"`
 }
 
 // WeComBot maintains one outbound WebSocket connection to WeCom Smart Robot gateway.
@@ -81,7 +81,7 @@ func NewWeComBot(
 		cred.Label = "wecom-bot"
 	}
 	if logger == nil {
-		logger = logx.NewStdLogger("wol-wecom", logx.LevelInfo)
+		logger = logx.NewStdLogger("wol-wecom", logx.WithStdLevel(logx.LevelInfo))
 	}
 	return &WeComBot{
 		cred:      cred,
@@ -374,8 +374,8 @@ func computeWSAccept(secKey string) string {
 	return base64.StdEncoding.EncodeToString(h.Sum(nil))
 }
 
-func (w *minimalWS) Close() error { return w.conn.Close() }
-func (w *minimalWS) SetReadDeadline(t time.Time) error { return w.conn.SetReadDeadline(t) }
+func (w *minimalWS) Close() error                       { return w.conn.Close() }
+func (w *minimalWS) SetReadDeadline(t time.Time) error  { return w.conn.SetReadDeadline(t) }
 func (w *minimalWS) SetWriteDeadline(t time.Time) error { return w.conn.SetWriteDeadline(t) }
 
 func (w *minimalWS) WriteText(s string) error {

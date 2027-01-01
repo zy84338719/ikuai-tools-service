@@ -33,7 +33,7 @@ func InitWOLManager() {
 			Channel:     channel,
 			Actor:       actor,
 		})
-	}, logx.NewStdLogger("ikuai-wol", logx.LevelInfo))
+	}, logx.NewStdLogger("ikuai-wol", logx.WithStdLevel(logx.LevelInfo)))
 	reloadWOLManagerFromDB(context.Background())
 }
 
@@ -83,8 +83,8 @@ func ExecuteWOL(ctx context.Context, req WOLRequest) (string, error) {
 	}
 
 	var (
-		method string
-		resMsg string
+		method  string
+		resMsg  string
 		lastErr error
 	)
 

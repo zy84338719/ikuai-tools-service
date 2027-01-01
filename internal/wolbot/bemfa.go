@@ -58,9 +58,9 @@ type BemfaStatus struct {
 
 // BemfaWorker maintains an outbound MQTT 3.1.1 / Bemfa TCP subscription to bemfa.com.
 type BemfaWorker struct {
-	cfg      BemfaConfig
-	wakeFn   func(actor string) (string, error)
-	logger   logx.Logger
+	cfg    BemfaConfig
+	wakeFn func(actor string) (string, error)
+	logger logx.Logger
 
 	mu        sync.Mutex
 	conn      net.Conn
@@ -77,7 +77,7 @@ type BemfaWorker struct {
 
 func NewBemfaWorker(cfg BemfaConfig, wakeFn func(actor string) (string, error), logger logx.Logger) *BemfaWorker {
 	if logger == nil {
-		logger = logx.NewStdLogger("wol-bemfa", logx.LevelInfo)
+		logger = logx.NewStdLogger("wol-bemfa", logx.WithStdLevel(logx.LevelInfo))
 	}
 	if strings.TrimSpace(cfg.Server) == "" {
 		cfg.Server = defaultBemfaServer

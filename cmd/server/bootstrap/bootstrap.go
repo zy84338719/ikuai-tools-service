@@ -14,10 +14,11 @@ import (
 	"github.com/cloudwego/hertz/pkg/app"
 	"github.com/cloudwego/hertz/pkg/app/server"
 	"github.com/cloudwego/hertz/pkg/common/hlog"
-	kserver "github.com/cloudwego/kitex/server"
 	"github.com/cloudwego/kitex/pkg/klog"
+	kserver "github.com/cloudwego/kitex/server"
 	"github.com/oekit/bootstrap"
 	"github.com/oekit/bootstrap/healthz"
+	nacosboot "github.com/oekit/bootstrap/nacos"
 	"github.com/oekit/concurrency/async"
 	hz "github.com/oekit/hertz"
 	ekitkitex "github.com/oekit/kitex"
@@ -27,7 +28,6 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
 	"github.com/zy84338719/ikuai-agent/agentrpc/kitex_gen/agent/agentgatewayservice"
-	exportermetrics "github.com/zy84338719/ikuai_exporter/metrics"
 	"github.com/zy84338719/ikuai-tools-service/internal/agenthub"
 	routersvc "github.com/zy84338719/ikuai-tools-service/internal/app/router"
 	"github.com/zy84338719/ikuai-tools-service/internal/conf"
@@ -41,6 +41,7 @@ import (
 	"github.com/zy84338719/ikuai-tools-service/internal/repo/redis"
 	apihandler "github.com/zy84338719/ikuai-tools-service/internal/transport/http/handler"
 	"github.com/zy84338719/ikuai-tools-service/internal/transport/http/middleware"
+	exportermetrics "github.com/zy84338719/ikuai_exporter/metrics"
 )
 
 // Run boots HTTP (Hertz) + AgentGateway (Kitex bidi-stream) + Prometheus + Jobs
@@ -107,9 +108,9 @@ func Run(configPath string) error {
 		logger.Warn("start job scheduler failed", "err", err)
 	}
 
-	b, err := bootstrap.New(
+	bootOpts := []bootstrap.BootstrapperOption{
 		bootstrap.WithServiceName(cfg.App.Name),
-		bootstrap.WithShutdownTimeout(15*time.Second),
+		bootstrap.WithShutdownTimeout(15 * time.Second),
 		bootstrap.WithShutdownHook("ikuai-cleanup", func(ctx context.Context) error {
 			healthz.MarkClosed()
 			apihandler.StopWOLManager()
@@ -124,7 +125,10 @@ func Run(configPath string) error {
 			Cleanup()
 			return nil
 		}),
-	)
+	}
+	bootOpts = append(bootOpts, nacosBootOptions(cfg)...)
+	registerNacosHealthCheck()
+	b, err := bootstrap.New(bootOpts...)
 	if err != nil {
 		return err
 	}
@@ -145,9 +149,71 @@ func Run(configPath string) error {
 				ekitkitex.WithReadyAddr(fmt.Sprintf("%s:%d", cfg.AgentGateway.Host, cfg.AgentGateway.Port)),
 			)
 		}
+		if err := conf.WatchNacos(app.Context(), onConfigApplied); err != nil {
+			logger.Warn("nacos config hot-reload watch failed", "err", err)
+		}
 		<-app.Context().Done()
 		return nil
 	})
+}
+
+// nnsComponents tracks the NNS registration components for the /health check.
+var nnsComponents []*nacosboot.NNSComponent
+
+// nacosBootOptions returns bootstrap/nacos NNS components that register this
+// process in Nacos once app.Ready() fires (after the servers are accepting
+// connections): the HTTP API under app.name and the Kitex AgentGateway under
+// agent_gateway.service_name. Empty when nacos.addr is not configured.
+// Components are constructed (not via nacos.WithNNS) so their registration
+// state can be surfaced through the nacos healthz check.
+func nacosBootOptions(cfg *conf.Config) []bootstrap.BootstrapperOption {
+	if !cfg.NacosEnabled() {
+		return nil
+	}
+	mk := func(c *nacosboot.NNSComponent) bootstrap.BootstrapperOption {
+		nnsComponents = append(nnsComponents, c)
+		return func(b *bootstrap.Bootstrapper) { b.AddComponent(c) }
+	}
+	opts := []bootstrap.BootstrapperOption{
+		mk(&nacosboot.NNSComponent{
+			NacosCfg: cfg.NacosHTTPBootstrap(),
+			Port:     cfg.Server.Port,
+		}),
+	}
+	if cfg.AgentGateway.Enabled {
+		opts = append(opts, mk(&nacosboot.NNSComponent{
+			NacosCfg: cfg.NacosGatewayBootstrap(),
+			Port:     cfg.AgentGateway.Port,
+		}))
+	}
+	return opts
+}
+
+// registerNacosHealthCheck surfaces Nacos registration state through /health:
+// failed/abandoned registration reports as degraded (HTTP 200 + visible
+// warning, no readiness-probe flap) since the registry is a soft dependency.
+func registerNacosHealthCheck() {
+	healthz.RegisterCheck("nacos", func(_ context.Context) error {
+		for _, c := range nnsComponents {
+			st := c.RegistrationState()
+			if st == nil {
+				continue
+			}
+			switch st.Phase {
+			case nacosboot.PhaseFailed, nacosboot.PhaseAbandoned:
+				return healthz.Degraded(fmt.Errorf("nacos registration %s for %s: %v", st.Phase, st.Service, st.Err))
+			}
+		}
+		return nil
+	})
+}
+
+// onConfigApplied applies side effects of a validated config hot-reload.
+func onConfigApplied(old, new *conf.Config) {
+	if old == nil || old.Log.Level != new.Log.Level {
+		logger.ApplyLevel(new.Log.Level)
+		logger.Info("log level applied from config hot-reload", "level", new.Log.Level)
+	}
 }
 
 func initConfig(configPath string) error {
@@ -300,54 +366,52 @@ func initServer(cfg *conf.Config) *server.Hertz {
 	h.Use(middleware.Logger())
 	h.Use(middleware.SecurityHeaders())
 	h.Use(middleware.CORS(cfg.Server.CORSOrigins))
-	h.Use(middleware.Auth(cfg.Auth.APIKey))
+	h.Use(middleware.Auth(func() string { return conf.Current().Auth.APIKey }))
 	h.Use(middleware.Audit())
 
-	// Real oekit/bootstrap/healthz probes.
+	// Real oekit/bootstrap/healthz probes. Handle returns (status, JSON body);
+	// surface the body so check details (database/redis/nacos) are observable.
 	h.GET("/health", func(ctx context.Context, c *app.RequestContext) {
-		status, _ := healthz.Handle(ctx)
-		body := c.Response.Body()
-		if len(body) == 0 {
-			c.JSON(status, map[string]any{"code": 0, "message": "ok", "data": map[string]any{"status": "ok", "service": cfg.App.Name, "version": cfg.App.Version}})
-		}
+		status, body := healthz.Handle(ctx)
+		writeHealthzBody(c, status, body, "ok")
 	})
 	h.GET("/live", func(_ context.Context, c *app.RequestContext) {
 		resp.Success(c, map[string]any{"status": "live"})
 	})
 	h.GET("/ready", func(ctx context.Context, c *app.RequestContext) {
-		status, _ := healthz.Handle(ctx)
-		body := c.Response.Body()
-		if len(body) == 0 {
-			c.JSON(status, map[string]any{"code": 0, "message": "ready", "data": map[string]any{"status": "ready"}})
-		}
+		status, body := healthz.Handle(ctx)
+		writeHealthzBody(c, status, body, "ready")
 	})
 	h.GET("/ping", func(_ context.Context, c *app.RequestContext) {
 		resp.Success(c, map[string]any{"pong": true})
 	})
 	h.GET("/version", func(_ context.Context, c *app.RequestContext) {
-		resp.Success(c, map[string]any{"name": cfg.App.Name, "version": cfg.App.Version})
+		appCfg := conf.Current().App
+		resp.Success(c, map[string]any{"name": appCfg.Name, "version": appCfg.Version})
 	})
 
-	registerAuthRoutes(h, cfg)
+	registerAuthRoutes(h)
 	registerAllRoutes(h)
 	registerStaticFrontend(h, cfg)
 
 	return h
 }
 
-func registerAuthRoutes(h *server.Hertz, cfg *conf.Config) {
+func registerAuthRoutes(h *server.Hertz) {
 	h.GET("/api/v1/auth/status", func(_ context.Context, c *app.RequestContext) {
+		cur := conf.Current()
 		resp.Success(c, map[string]any{
-			"auth_enabled": cfg.Auth.APIKey != "",
-			"mode":         cfg.Server.Mode,
-			"version":      cfg.App.Version,
+			"auth_enabled": cur.Auth.APIKey != "",
+			"mode":         cur.Server.Mode,
+			"version":      cur.App.Version,
 		})
 	})
 	h.POST("/api/v1/auth/login", func(_ context.Context, c *app.RequestContext) {
 		var req struct {
 			APIKey string `json:"api_key"`
 		}
-		if cfg.Auth.APIKey == "" {
+		apiKey := conf.Current().Auth.APIKey
+		if apiKey == "" {
 			resp.Success(c, map[string]any{"token": "", "auth_enabled": false})
 			return
 		}
@@ -355,7 +419,7 @@ func registerAuthRoutes(h *server.Hertz, cfg *conf.Config) {
 			resp.BadRequest(c, err.Error())
 			return
 		}
-		if req.APIKey != cfg.Auth.APIKey {
+		if req.APIKey != apiKey {
 			resp.Unauthorized(c, "invalid API key")
 			return
 		}
@@ -695,8 +759,8 @@ func registerAllRoutes(h *server.Hertz) {
 	sec.GET("/secondary-route", apihandler.GetSecuritySecondaryRoute)
 	sec.PUT("/secondary-route", apihandler.UpdateSecuritySecondaryRoute)
 	for _, pair := range []struct {
-		path             string
-		l, a, e, p, d    app.HandlerFunc
+		path          string
+		l, a, e, p, d app.HandlerFunc
 	}{
 		{"url-black-rules", apihandler.ListURLBlackRules, apihandler.AddURLBlackRules, apihandler.EditURLBlackRules, apihandler.PatchURLBlackRules, apihandler.DeleteURLBlackRules},
 		{"url-keywords-rules", apihandler.ListURLKeywordsRules, apihandler.AddURLKeywordsRules, apihandler.EditURLKeywordsRules, apihandler.PatchURLKeywordsRules, apihandler.DeleteURLKeywordsRules},
@@ -765,7 +829,7 @@ func registerAllRoutes(h *server.Hertz) {
 	v1.GET("/objects-refs/:type", apihandler.GetObjectRefs)
 	obj := v1.Group("/objects")
 	for _, pair := range []struct {
-		path string
+		path       string
 		l, a, e, d app.HandlerFunc
 	}{
 		{"ip6", apihandler.ListIP6Objects, apihandler.AddIP6Objects, apihandler.EditIP6Objects, apihandler.DeleteIP6Objects},
@@ -923,6 +987,18 @@ func registerStaticFrontend(h *server.Hertz, cfg *conf.Config) {
 func fileExists(p string) bool {
 	st, err := os.Stat(p)
 	return err == nil && !st.IsDir()
+}
+
+// writeHealthzBody writes the oekit healthz Result JSON verbatim so per-check
+// detail (failures, degraded soft dependencies) reaches the probe caller.
+func writeHealthzBody(c *app.RequestContext, status int, body string, fallback string) {
+	if body == "" {
+		resp.Success(c, map[string]any{"status": fallback})
+		return
+	}
+	c.Response.Header.SetContentTypeBytes([]byte("application/json"))
+	c.SetStatusCode(status)
+	c.SetBodyString(body)
 }
 
 func initMetrics(cfg *conf.Config) *prometheus.Registry {

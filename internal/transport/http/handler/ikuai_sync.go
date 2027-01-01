@@ -4,9 +4,9 @@ import (
 	"context"
 
 	"github.com/cloudwego/hertz/pkg/app"
+	"github.com/oekit/concurrency/gopool"
 	"github.com/zy84338719/ikuai-tools-service/internal/conf"
 	"github.com/zy84338719/ikuai-tools-service/internal/job"
-	"github.com/oekit/concurrency/gopool"
 	"github.com/zy84338719/ikuai-tools-service/internal/pkg/resp"
 )
 
@@ -23,7 +23,7 @@ func GetSyncStatus(ctx context.Context, c *app.RequestContext) {
 
 type TriggerCustomISPReq struct {
 	Tag     string   `json:"tag"`
-	Name    string   `json:"name"`    // legacy alias for Tag
+	Name    string   `json:"name"` // legacy alias for Tag
 	Url     []string `json:"url"`
 	Comment string   `json:"comment"`
 	GhProxy string   `json:"gh_proxy"`
@@ -103,10 +103,7 @@ func TriggerStreamDomainSync(ctx context.Context, c *app.RequestContext) {
 
 // globalJobsConfig returns the global jobs config merged with an optional ghProxy override.
 func globalJobsConfig(ghProxyOverride string) *conf.JobsConfig {
-	var base conf.JobsConfig
-	if conf.GlobalConfig != nil {
-		base = conf.GlobalConfig.Jobs
-	}
+	base := conf.Current().Jobs
 	if ghProxyOverride != "" {
 		base.GhProxy = ghProxyOverride
 	}

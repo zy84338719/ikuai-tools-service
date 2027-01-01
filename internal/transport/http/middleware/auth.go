@@ -51,10 +51,13 @@ func extractAPIKey(c *app.RequestContext) string {
 	return ""
 }
 
-// Auth enforces API key authentication on /api/* requests when apiKey is non-empty.
-func Auth(apiKey string) app.HandlerFunc {
-	enabled := apiKey != ""
+// Auth enforces API key authentication on /api/* requests. keyFn is evaluated
+// per request so key rotation through config hot-reload takes effect without a
+// restart; an empty returned key disables authentication.
+func Auth(keyFn func() string) app.HandlerFunc {
 	return func(ctx context.Context, c *app.RequestContext) {
+		apiKey := keyFn()
+		enabled := apiKey != ""
 		if !enabled || isPublic(string(c.URI().Path())) {
 			if !enabled {
 				c.Set(CtxKeyActor, "anonymous")

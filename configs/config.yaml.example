@@ -74,6 +74,30 @@ metrics:
   path: "/metrics"
   port: 9100
 
+# Nacos service registry & remote config (oekit registry/nacos).
+# When addr is set: ikuai-tools-service (app.name, server.port) and the Kitex
+# AgentGateway (agent_gateway.service_name, agent_gateway.port) register
+# themselves in Nacos after the servers are ready (oekit bootstrap/nacos NNS),
+# and cross-network ikuai-agents can discover the gateway instead of dialing a
+# fixed server_addr. When data_id is also set, that Nacos config is merged over
+# this file at startup (remote wins; load failure aborts startup) AND watched
+# for changes: pushes are hot-reloaded at runtime (auth.api_key rotation,
+# log.level, jobs.* take effect live; port/db/redis changes need a restart and
+# are logged as such). Invalid pushes are rejected and the live config stays.
+# Empty addr disables the whole integration (default).
+nacos:
+  addr: ""                    # e.g. "nacos.example.com:8848" (host:port[/path])
+  context_path: "/nacos"
+  namespace_id: ""            # e.g. "dev" / "prod"
+  group: "DEFAULT_GROUP"
+  data_id: ""                 # remote config data id; empty = local file only
+  username: ""
+  password: ""
+  service_name: ""            # HTTP service registration name; defaults to app.name
+  grpc_port: 0                # Nacos gRPC port override (NodePort: container port 9848)
+  first_read_attempts: 0      # remote-config first-read retries (0 = 3, <0 = no retry)
+  first_read_backoff_seconds: 0  # retry backoff base (0 = 2s)
+
 jobs:
   skip_start: false
   gh_proxy: ""

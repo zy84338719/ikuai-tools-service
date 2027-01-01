@@ -35,7 +35,7 @@ func startTestHertzServer(t *testing.T, apiKey string) string {
 	h := server.New(server.WithListener(ln))
 	h.Use(middleware.SecurityHeaders())
 	h.Use(middleware.CORS(nil))
-	h.Use(middleware.Auth(apiKey))
+	h.Use(middleware.Auth(func() string { return apiKey }))
 	h.Use(middleware.Audit())
 
 	mcpH := MCPServerHandler()

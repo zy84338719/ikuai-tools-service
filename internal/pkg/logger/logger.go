@@ -8,6 +8,7 @@ import (
 
 var (
 	appLogger   logx.Logger
+	rawLogger   logx.Logger
 	auditLogger logx.Logger
 	rotSink     *sink.RotatingSink
 )
@@ -34,8 +35,22 @@ func Init(cfg *conf.Config) error {
 	}
 	logx.SetDefault(base)
 	appLogger = base
+	rawLogger = raw
 	auditLogger = logx.NewAuditLogger("ikuai-audit")
 	return nil
+}
+
+// ApplyLevel hot-applies a log level to the live logger (config hot-reload).
+// Both the backend and the filter wrapper's gate are set: the wrapper can only
+// tighten relative to its base, so raising verbosity must widen both.
+func ApplyLevel(level string) {
+	lvl := logx.ParseLogLevelOr(level, logx.LevelInfo)
+	if rawLogger != nil {
+		rawLogger.SetLevel(lvl)
+	}
+	if appLogger != nil {
+		appLogger.SetLevel(lvl)
+	}
 }
 
 func L() logx.Logger {

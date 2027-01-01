@@ -62,8 +62,8 @@ var (
 )
 
 func currentServerVersion() string {
-	if conf.GlobalConfig != nil && strings.TrimSpace(conf.GlobalConfig.App.Version) != "" {
-		return strings.TrimSpace(conf.GlobalConfig.App.Version)
+	if v := strings.TrimSpace(conf.Current().App.Version); v != "" {
+		return v
 	}
 	return mcpDefaultVersion
 }
@@ -727,7 +727,7 @@ type mcpToolInfo struct {
 func GetMCPInfo(ctx context.Context, c *app.RequestContext) {
 	initMCPServer()
 
-	authEnabled := conf.GlobalConfig != nil && conf.GlobalConfig.Auth.APIKey != ""
+	authEnabled := conf.Current().Auth.APIKey != ""
 	toolList := make([]mcpToolInfo, 0, len(mcpEntries))
 	readCount, writeCount := 0, 0
 	for _, e := range mcpEntries {

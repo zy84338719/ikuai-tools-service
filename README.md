@@ -120,6 +120,16 @@ job（定时）→ Registry.Names() 遍历每台路由器 → SyncCustomISP/Sync
 | `ikuai.*` | 默认路由器（legacy；推荐用 `/api/v1/routers` API 管理） |
 | `metrics.*` | 内嵌 Prometheus exporter（独立 9100 端口） |
 | `jobs.*` | 定时同步任务（custom_isp / stream_domain） |
+| `nacos.*` | Nacos 注册发现 + 远程配置（oekit registry/nacos），空 `addr` 关闭 |
+
+## Nacos 服务发现
+
+配置 `nacos.addr` 后（配置结构直接内嵌 oekit `registry/nacos.Bootstrap`，支持 `NACOS_ADDR` 等环境变量覆盖）：
+
+- **服务注册**（oekit `bootstrap/nacos` NNS）：HTTP API 按 `app.name` 注册到 `server.port`，Kitex AgentGateway 按 `agent_gateway.service_name` 注册到 `agent_gateway.port`；注册在 server 就绪（`app.Ready()`）之后执行，关停时先反注册。注册状态经 `/health` 的 `nacos` 检查项暴露（注册失败报 degraded，不摘流）。
+- **远程配置**：同时配置 `nacos.data_id` 时，启动期用 oekit `registry/nacos.LoadAndMerge` 将该 Nacos 配置合并覆盖本地文件（远端优先；拉取失败中止启动，避免用过期配置静默跑）。
+- **配置热更新**：启动后经 oekit `registry/nacos.ListenCtx` 监听 `data_id` 变更，推送即生效——`auth.api_key`（免重启轮换）、`log.level`（即时调级）、`jobs.*` 等运行时读取的配置直接生效；`server`/`database`/`redis`/`nacos` 等启动期接线的段变更会记录 WARN 提示需重启。非法推送（校验失败）被拒绝，保持当前配置继续运行。
+- **agent 侧发现**：ikuai-agent 配置同款 `nacos.addr` 后，通过 NNS 解析 `agent.service_name`（默认 `ikuai-agent-gateway`）选择健康实例连接，`agent.server_addr` 作为注册中心故障时的静态兜底（实测注册中心宕机时自动回退直连）。
 
 ## 部署
 
